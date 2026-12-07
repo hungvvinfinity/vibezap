@@ -393,23 +393,23 @@ impl TextInjector {
 
     fn emit_paste(&mut self, is_terminal: bool) -> Result<()> {
         if is_terminal {
-            let events = [
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1),
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1),
-                InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1),
-                InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0),
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0),
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0),
-            ];
-            self.uinput.emit(&events)?;
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1)])?;
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0)])?;
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0)])?;
         } else {
-            let events = [
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1),
-                InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1),
-                InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0),
-                InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0),
-            ];
-            self.uinput.emit(&events)?;
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0)])?;
+            thread::sleep(Duration::from_millis(12));
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0)])?;
         }
         Ok(())
     }
