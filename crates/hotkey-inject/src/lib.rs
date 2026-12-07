@@ -334,6 +334,7 @@ fn is_keyboard_device(device: &evdev::Device, key1: Key, key2: Key) -> bool {
 /// then restores the previous clipboard contents.
 pub struct TextInjector {
     uinput: VirtualDevice,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl TextInjector {
@@ -355,7 +356,8 @@ impl TextInjector {
         // Give Wayland/X11 compositor a brief moment to recognize the new virtual keyboard
         thread::sleep(Duration::from_millis(120));
 
-        Ok(Self { uinput })
+        let clipboard = arboard::Clipboard::new().ok();
+        Ok(Self { uinput, clipboard })
     }
 
     /// Copy `text` to clipboard, emit `Ctrl+Shift+V` (terminal) or `Ctrl+V` (GUI),
@@ -366,25 +368,26 @@ impl TextInjector {
         }
 
         let is_terminal = is_active_window_terminal();
-        let prev_clipboard = get_clipboard_text();
+        let prev_clipboard = get_clipboard_text(self.clipboard.as_mut());
 
-        set_clipboard_text(text).context("failed to copy text to clipboard")?;
-        thread::sleep(Duration::from_millis(35));
+        set_clipboard_text(self.clipboard.as_mut(), text)
+            .context("failed to copy text to clipboard")?;
+        thread::sleep(Duration::from_millis(45));
 
         self.emit_paste(is_terminal)
             .context("failed to emit paste shortcut")?;
 
         // Allow target application time to read clipboard before restoring
-        thread::sleep(Duration::from_millis(140));
+        thread::sleep(Duration::from_millis(160));
 
         match prev_clipboard {
             Some(prev) => {
-                if let Err(err) = set_clipboard_text(&prev) {
+                if let Err(err) = set_clipboard_text(self.clipboard.as_mut(), &prev) {
                     log::debug!("Failed to restore previous clipboard: {err:#}");
                 }
             }
             None => {
-                clear_clipboard();
+                clear_clipboard(self.clipboard.as_mut());
             }
         }
 
@@ -576,7 +579,7 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-fn get_clipboard_text() -> Option<String> {
+fn get_clipboard_text(cb: Option<&mut arboard::Clipboard>) -> Option<String> {
     if is_wayland() {
         if let Ok(output) = Command::new("wl-paste")
             .arg("--no-newline")
@@ -591,12 +594,18 @@ fn get_clipboard_text() -> Option<String> {
         }
     }
 
+    if let Some(cb) = cb {
+        if let Ok(s) = cb.get_text() {
+            return Some(s);
+        }
+    }
+
     arboard::Clipboard::new()
         .ok()
-        .and_then(|mut cb| cb.get_text().ok())
+        .and_then(|mut tmp| tmp.get_text().ok())
 }
 
-fn set_clipboard_text(text: &str) -> Result<()> {
+fn set_clipboard_text(cb: Option<&mut arboard::Clipboard>, text: &str) -> Result<()> {
     if is_wayland() {
         if let Ok(mut child) = Command::new("wl-copy")
             .stdin(Stdio::piped())
@@ -615,13 +624,36 @@ fn set_clipboard_text(text: &str) -> Result<()> {
         }
     }
 
-    let mut cb = arboard::Clipboard::new().context("failed to open arboard clipboard")?;
-    cb.set_text(text.to_string())
+    if let Some(cb) = cb {
+        if cb.set_text(text.to_string()).is_ok() {
+            return Ok(());
+        }
+    }
+
+    if let Ok(mut child) = Command::new("xclip")
+        .args(["-selection", "clipboard"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    let mut tmp = arboard::Clipboard::new().context("failed to open arboard clipboard")?;
+    tmp.set_text(text.to_string())
         .context("arboard set_text failed")?;
     Ok(())
 }
 
-fn clear_clipboard() {
+fn clear_clipboard(cb: Option<&mut arboard::Clipboard>) {
     if is_wayland() {
         if let Ok(status) = Command::new("wl-copy")
             .arg("--clear")
@@ -634,8 +666,10 @@ fn clear_clipboard() {
             }
         }
     }
-    if let Ok(mut cb) = arboard::Clipboard::new() {
+    if let Some(cb) = cb {
         let _ = cb.clear();
+    } else if let Ok(mut tmp) = arboard::Clipboard::new() {
+        let _ = tmp.clear();
     }
 }
 
