@@ -1,0 +1,15 @@
+[package]
+name = "asr-engine"
+version = "0.1.0"
+edition = "2021"
+description = "CPU-only Rust ASR engine using ONNX Runtime, Kaldi fbank, and Zipformer RNN-T"
+
+[dependencies]
+core-types = { path = "../core-types" }
+anyhow = "1.0"
+hound = "3.5"
+log = "0.4"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+rustfft = "6.4"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip"] }

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/core-types",
+    "crates/asr-engine",
+    "crates/audio-input",
+    "crates/hotkey-inject",
+    "crates/ui-overlay",
+]
+
+[package]
+name = "voxtype"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight CPU-only Vietnamese & English voice typing app for Linux"
+
+[dependencies]
+core-types = { path = "crates/core-types" }
+asr-engine = { path = "crates/asr-engine" }
+audio-input = { path = "crates/audio-input" }
+hotkey-inject = { path = "crates/hotkey-inject" }
+ui-overlay = { path = "crates/ui-overlay" }
+anyhow = "1.0"
+crossbeam-channel = "0.5"
+directories = "5.0"
+env_logger = "0.11"
+log = "0.4"
+ctrlc = "3.4"

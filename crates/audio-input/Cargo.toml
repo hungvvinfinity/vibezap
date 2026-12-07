@@ -1,0 +1,10 @@
+[package]
+name = "audio-input"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core-types = { path = "../core-types" }
+anyhow = "1.0"
+cpal = "0.15"
+log = "0.4"
