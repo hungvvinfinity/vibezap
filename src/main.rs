@@ -275,6 +275,7 @@ fn run_coordinator_loop(
         };
 
         let Some(ev) = event else { continue };
+        log::debug!("Received control event: {ev:?}");
         match ev {
             ControlEvent::HotkeyPressed => {
                 done_until = None;

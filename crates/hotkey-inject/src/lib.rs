@@ -217,10 +217,8 @@ impl HotkeyMatcher {
 
         if pressed {
             if key == self.main_hotkey.key && self.modifiers.matches(&self.main_hotkey) {
-                if !self.main_active {
-                    self.main_active = true;
-                    return Some(ControlEvent::HotkeyPressed);
-                }
+                self.main_active = true;
+                return Some(ControlEvent::HotkeyPressed);
             } else if key == self.lang_hotkey.key && self.modifiers.matches(&self.lang_hotkey) {
                 return Some(ControlEvent::ToggleLanguage);
             } else if key == Key::KEY_ESC && !self.modifiers.ctrl() && !self.modifiers.alt() {

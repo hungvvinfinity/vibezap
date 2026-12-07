@@ -224,10 +224,15 @@ impl ApplicationHandler<UiEvent> for PillApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if should_show_pill(&self.visual.state) && !self.pill_failed {
-            if let Some(window) = &self.window {
-                window.request_redraw();
+            let next_frame_at = self.last_frame + ANIMATION_INTERVAL;
+            if Instant::now() >= next_frame_at {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + ANIMATION_INTERVAL));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_at));
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + ANIMATION_INTERVAL));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
