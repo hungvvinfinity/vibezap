@@ -96,12 +96,25 @@ impl AsrEngine {
         };
 
         self.ensure_loaded(lang)?;
-        let features = self.fbank.compute(audio);
-        let model = self
-            .loaded
-            .get_mut(&lang)
-            .context("model should be loaded")?;
-        model.transcribe_features(features.view())
+        // Split audio >25s into chunks to stay within Zipformer's exported positional encoding window.
+        const MAX_CHUNK_SAMPLES: usize = 25 * 16_000;
+        let mut parts: Vec<String> = Vec::new();
+        for chunk in audio.chunks(MAX_CHUNK_SAMPLES) {
+            if chunk.len() < 800 {
+                continue;
+            }
+            let features = self.fbank.compute(chunk);
+            let model = self
+                .loaded
+                .get_mut(&lang)
+                .context("model should be loaded")?;
+            let text = model.transcribe_features(features.view())?;
+            let trimmed_part = text.trim();
+            if !trimmed_part.is_empty() {
+                parts.push(trimmed_part.to_string());
+            }
+        }
+        Ok(parts.join(" "))
     }
 
     /// Reads a WAV file via `hound` (16 kHz mono/stereo PCM or float) and transcribes it.
