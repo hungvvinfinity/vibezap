@@ -99,25 +99,101 @@ fn command_exists(cmd: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn check_input_event_access() -> (bool, bool) {
+    let mut found_event_dev = false;
+    let mut readable_event_dev = false;
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("event") {
+                found_event_dev = true;
+                if std::fs::File::open(entry.path()).is_ok() {
+                    readable_event_dev = true;
+                    break;
+                }
+            }
+        }
+    }
+    (found_event_dev, readable_event_dev)
+}
+
+#[cfg(target_os = "linux")]
+fn check_uinput_access() -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_and_grant_input_permissions() -> bool {
+    let has_display =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if !has_display || !command_exists("zenity") || !command_exists("pkexec") {
+        return false;
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let valid_user = !user.is_empty()
+        && user != "root"
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !valid_user {
+        return false;
+    }
+
+    let ask = Command::new("zenity")
+        .args([
+            "--question",
+            "--title=VoxType — System Permissions Required",
+            "--width=440",
+            "--ok-label=Grant Permissions",
+            "--cancel-label=Later",
+            "--text=VoxType needs permission to read global hotkeys (/dev/input) and inject text (/dev/uinput).\n\nGrant permissions now? (You will be asked for your password.)",
+        ])
+        .status();
+    if !matches!(ask, Ok(s) if s.success()) {
+        return false;
+    }
+
+    let script = r#"
+set -e
+USER_NAME="$1"
+modprobe uinput 2>/dev/null || true
+if [ ! -f /lib/udev/rules.d/60-voxtype-uinput.rules ]; then
+  printf 'KERNEL=="uinput", GROUP="input", MODE="0660", TAG+="uaccess", OPTIONS+="static_node=uinput"\n' > /lib/udev/rules.d/60-voxtype-uinput.rules
+fi
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --name-match=uinput 2>/dev/null || true
+if ! id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx "input"; then
+  usermod -aG input "$USER_NAME"
+fi
+if command -v setfacl >/dev/null 2>&1; then
+  setfacl -m "u:${USER_NAME}:rw" /dev/uinput /dev/input/event* 2>/dev/null || true
+fi
+"#;
+    Command::new("pkexec")
+        .args(["sh", "-c", script, "voxtype-setup", &user])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn check_system_dependencies() {
     #[cfg(target_os = "linux")]
     {
         let mut issues: Vec<String> = Vec::new();
 
-        // 1. /dev/input/event* readability (input group)
-        let mut found_event_dev = false;
-        let mut readable_event_dev = false;
-        if let Ok(entries) = std::fs::read_dir("/dev/input") {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("event") {
-                    found_event_dev = true;
-                    if std::fs::File::open(entry.path()).is_ok() {
-                        readable_event_dev = true;
-                        break;
-                    }
-                }
-            }
+        // 1. /dev/input/event* readability & /dev/uinput writability
+        let (mut found_event_dev, mut readable_event_dev) = check_input_event_access();
+        let mut uinput_res = check_uinput_access();
+        if (!readable_event_dev || uinput_res.is_err()) && prompt_and_grant_input_permissions() {
+            (found_event_dev, readable_event_dev) = check_input_event_access();
+            uinput_res = check_uinput_access();
         }
+
         if !readable_event_dev {
             if found_event_dev {
                 issues.push(
@@ -130,8 +206,7 @@ fn check_system_dependencies() {
             }
         }
 
-        // 2. /dev/uinput writability
-        if let Err(err) = std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
+        if let Err(err) = uinput_res {
             issues.push(format!(
                 "/dev/uinput is not writable ({err}; auto-paste Ctrl+V will fail). Fix: sudo usermod -aG input $USER and ensure uinput udev rule/module is active"
             ));

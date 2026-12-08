@@ -31,7 +31,7 @@ install -m 0755 "target/release/voxtype" "$STAGING_DIR/usr/bin/voxtype"
 install -m 0755 "target/ort/libonnxruntime.so" "$STAGING_DIR/usr/lib/voxtype/libonnxruntime.so"
 install -m 0644 "packaging/deb/voxtype.desktop" "$STAGING_DIR/usr/share/applications/voxtype.desktop"
 install -m 0644 "packaging/deb/voxtype.svg" "$STAGING_DIR/usr/share/icons/hicolor/scalable/apps/voxtype.svg"
-install -m 0644 "packaging/deb/99-voxtype-uinput.rules" "$STAGING_DIR/lib/udev/rules.d/99-voxtype-uinput.rules"
+install -m 0644 "packaging/deb/60-voxtype-uinput.rules" "$STAGING_DIR/lib/udev/rules.d/60-voxtype-uinput.rules"
 install -m 0755 "packaging/deb/postinst" "$STAGING_DIR/DEBIAN/postinst"
 install -m 0755 "packaging/deb/postrm" "$STAGING_DIR/DEBIAN/postrm"
 find "$STAGING_DIR" -type d -exec chmod 0755 {} +
@@ -46,7 +46,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: VoxType Contributors <noreply@github.com>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libnotify-bin, zenity, pkexec | policykit-1, xdg-utils
+Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libnotify-bin, zenity, pkexec | policykit-1, xdg-utils, acl
 Recommends: wl-clipboard, xclip, xdotool, pipewire-pulse | pulseaudio
 Description: Lightweight CPU-only Vietnamese & English voice typing app for Linux
  VoxType provides fast, offline CPU-only Vietnamese and English speech-to-text
