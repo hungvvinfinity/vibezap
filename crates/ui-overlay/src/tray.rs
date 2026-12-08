@@ -269,17 +269,41 @@ impl Tray for VoxtypeTray {
 }
 
 /// Spawns the StatusNotifierItem tray service in the background.
+/// Retries up to 5 times with a 2-second backoff in case the desktop
+/// environment's StatusNotifierWatcher is not yet registered (e.g. right after
+/// boot or screen unlock).
 /// Returns `None` if no D-Bus session or StatusNotifierWatcher is available.
 pub fn spawn_tray(
     ctrl_tx: Sender<ControlEvent>,
     initial_cfg: &AppConfig,
 ) -> Option<ksni::blocking::Handle<VoxtypeTray>> {
-    let tray = VoxtypeTray::new(ctrl_tx, initial_cfg);
-    match tray.spawn() {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            log::warn!("System tray unavailable (StatusNotifierItem): {err}");
-            None
+    const MAX_ATTEMPTS: usize = 5;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        let tray = VoxtypeTray::new(ctrl_tx.clone(), initial_cfg);
+        match tray.spawn() {
+            Ok(handle) => {
+                if attempt > 1 {
+                    log::info!("System tray registered on attempt {attempt}/{MAX_ATTEMPTS}");
+                }
+                return Some(handle);
+            }
+            Err(err) => {
+                if attempt < MAX_ATTEMPTS {
+                    log::info!(
+                        "System tray unavailable on attempt {attempt}/{MAX_ATTEMPTS} ({err}); retrying in {}s...",
+                        RETRY_DELAY.as_secs()
+                    );
+                    std::thread::sleep(RETRY_DELAY);
+                } else {
+                    log::warn!(
+                        "System tray unavailable (StatusNotifierItem) after {MAX_ATTEMPTS} attempts: {err}"
+                    );
+                }
+            }
         }
     }
+
+    None
 }

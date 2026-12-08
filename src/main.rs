@@ -4,7 +4,8 @@ use audio_input::AudioRecorder;
 use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use hotkey_inject::{HotkeyListener, TextInjector};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -64,6 +65,128 @@ fn parse_cli_args() -> Result<CliAction> {
         Ok(CliAction::DownloadModels)
     } else {
         Ok(CliAction::RunDaemon)
+    }
+}
+
+fn command_exists(cmd: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(cmd);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return true;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_system_dependencies() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut issues: Vec<String> = Vec::new();
+
+        // 1. /dev/input/event* readability (input group)
+        let mut found_event_dev = false;
+        let mut readable_event_dev = false;
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("event") {
+                    found_event_dev = true;
+                    if std::fs::File::open(entry.path()).is_ok() {
+                        readable_event_dev = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !readable_event_dev {
+            if found_event_dev {
+                issues.push(
+                    "/dev/input/event* is not readable (global hotkeys require input group). Fix: sudo usermod -aG input $USER (then re-login)".to_string(),
+                );
+            } else {
+                issues.push(
+                    "No readable /dev/input/event* devices found (global hotkeys may fail). Fix: sudo usermod -aG input $USER".to_string(),
+                );
+            }
+        }
+
+        // 2. /dev/uinput writability
+        if let Err(err) = std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
+            issues.push(format!(
+                "/dev/uinput is not writable ({err}; auto-paste Ctrl+V will fail). Fix: sudo usermod -aG input $USER and ensure uinput udev rule/module is active"
+            ));
+        }
+
+        // 3. Clipboard tools (Wayland vs X11)
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false);
+        if is_wayland {
+            if !command_exists("wl-copy") && !command_exists("xclip") && !command_exists("xsel") {
+                issues.push(
+                    "No clipboard tool found for Wayland (install: wl-clipboard, or xclip / xsel)".to_string(),
+                );
+            }
+        } else if !command_exists("xclip") && !command_exists("xsel") {
+            issues.push(
+                "No clipboard tool found for X11 (install: xclip or xsel)".to_string(),
+            );
+        }
+
+        // 4. Audio input availability (ALSA capture device or PipeWire/PulseAudio socket)
+        let has_alsa_capture = std::fs::read_dir("/dev/snd")
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    s.starts_with("pcm") && s.ends_with('c')
+                })
+            })
+            .unwrap_or(false);
+        let has_audio_server = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| {
+                let base = PathBuf::from(dir);
+                base.join("pipewire-0").exists() || base.join("pulse/native").exists()
+            })
+            .unwrap_or(false);
+        if !has_alsa_capture && !has_audio_server {
+            issues.push(
+                "No audio input device or sound server detected (check microphone, pipewire, pulseaudio, or alsa-utils)".to_string(),
+            );
+        }
+
+        if !issues.is_empty() {
+            for issue in &issues {
+                log::warn!("Preflight check: {issue}");
+            }
+            let body = issues.join("\n");
+            if let Err(err) = Command::new("notify-send")
+                .args([
+                    "--app-name=Voxtype",
+                    "--urgency=normal",
+                    "Voxtype: Missing System Dependencies",
+                    &body,
+                ])
+                .status()
+            {
+                log::debug!("notify-send unavailable for preflight warning: {err}");
+            }
+        }
     }
 }
 
@@ -188,7 +311,35 @@ fn run_coordinator_loop(
         if cfg.audio_cue {
             recorder.play_cue(false);
         }
-        let samples = recorder.stop();
+        let mut samples = recorder.stop();
+        if let Some(wav_path) = std::env::var_os("VOXTYPE_TEST_WAV") {
+            let wav_path = PathBuf::from(wav_path);
+            if wav_path.exists() {
+                match read_wav_16k_mono(&wav_path) {
+                    Ok(wav_samples) => {
+                        log::info!(
+                            "VOXTYPE_TEST_WAV active: transcribing {} samples from {}",
+                            wav_samples.len(),
+                            wav_path.display()
+                        );
+                        samples = wav_samples;
+                    }
+                    Err(err) => {
+                        log::error!(
+                            "Failed to read VOXTYPE_TEST_WAV ({}): {err:#}",
+                            wav_path.display()
+                        );
+                        let _ = state_tx.send(AppState::Error(format!("Test WAV error: {err}")));
+                        return;
+                    }
+                }
+            } else {
+                log::warn!(
+                    "VOXTYPE_TEST_WAV set to {}, but file does not exist; using mic samples",
+                    wav_path.display()
+                );
+            }
+        }
         if samples.len() < 1600 {
             let _ = state_tx.send(AppState::Idle);
             return;
@@ -293,8 +444,16 @@ fn run_coordinator_loop(
                     HotkeyMode::Toggle => {
                         if !is_recording {
                             if let Err(err) = recorder.start() {
-                                let _ = state_tx.send(AppState::Error(format!("Mic error: {err}")));
-                                continue;
+                                let test_wav_ready = std::env::var_os("VOXTYPE_TEST_WAV")
+                                    .is_some_and(|p| Path::new(&p).exists());
+                                if test_wav_ready {
+                                    log::warn!(
+                                        "Mic unavailable ({err}); continuing because VOXTYPE_TEST_WAV is set"
+                                    );
+                                } else {
+                                    let _ = state_tx.send(AppState::Error(format!("Mic error: {err}")));
+                                    continue;
+                                }
                             }
                             if cfg.audio_cue {
                                 recorder.play_cue(true);
@@ -321,8 +480,16 @@ fn run_coordinator_loop(
                     HotkeyMode::HoldToTalk => {
                         if !is_recording {
                             if let Err(err) = recorder.start() {
-                                let _ = state_tx.send(AppState::Error(format!("Mic error: {err}")));
-                                continue;
+                                let test_wav_ready = std::env::var_os("VOXTYPE_TEST_WAV")
+                                    .is_some_and(|p| Path::new(&p).exists());
+                                if test_wav_ready {
+                                    log::warn!(
+                                        "Mic unavailable ({err}); continuing because VOXTYPE_TEST_WAV is set"
+                                    );
+                                } else {
+                                    let _ = state_tx.send(AppState::Error(format!("Mic error: {err}")));
+                                    continue;
+                                }
                             }
                             if cfg.audio_cue {
                                 recorder.play_cue(true);
@@ -448,6 +615,7 @@ fn main() -> Result<()> {
         CliAction::RunDaemon => {}
     }
 
+    check_system_dependencies();
     ensure_desktop_launcher();
 
     let (ctrl_tx, ctrl_rx) = unbounded::<ControlEvent>();

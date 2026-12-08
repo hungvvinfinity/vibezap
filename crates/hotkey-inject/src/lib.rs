@@ -327,8 +327,9 @@ fn is_keyboard_device(device: &evdev::Device, key1: Key, key2: Key) -> bool {
         || (keys.contains(key1) && keys.contains(key2))
 }
 
-/// Injects transcribed text into the active window using clipboard (`wl-copy` / `arboard`)
-/// + `evdev::uinput::VirtualDevice` (`Ctrl+Shift+V` for terminals, `Ctrl+V` for other GUI apps),
+/// Injects transcribed text into the active window using clipboard (`wl-copy` / `xclip` / `xsel` / `arboard`)
+/// + `evdev::uinput::VirtualDevice` (`Ctrl+Shift+V` for terminals, `Ctrl+V` for other GUI apps,
+/// or `Shift+Insert` with both CLIPBOARD and PRIMARY on Wayland when the active window is unknown),
 /// then restores the previous clipboard contents.
 pub struct TextInjector {
     uinput: VirtualDevice,
@@ -358,22 +359,39 @@ impl TextInjector {
         Ok(Self { uinput, clipboard })
     }
 
-    /// Copy `text` to clipboard, emit `Ctrl+Shift+V` (terminal) or `Ctrl+V` (GUI),
-    /// and restore the previous clipboard.
+    /// Copy `text` to clipboard, emit the appropriate paste shortcut (`Ctrl+Shift+V` for terminals,
+    /// `Ctrl+V` for GUI apps, or `Shift+Insert` with CLIPBOARD + PRIMARY on Wayland when the
+    /// active window class cannot be determined), and restore the previous clipboard.
     pub fn inject_text(&mut self, text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
 
-        let is_terminal = is_active_window_terminal();
+        let active_class = detect_active_window_class();
+        let shortcut = choose_paste_shortcut(is_wayland(), active_class.as_deref());
+        log::debug!(
+            "Injecting text: active_window_class={:?}, shortcut={:?}",
+            active_class,
+            shortcut
+        );
+
         let prev_clipboard = get_clipboard_text(self.clipboard.as_mut());
 
         set_clipboard_text(self.clipboard.as_mut(), text)
             .context("failed to copy text to clipboard")?;
+        if shortcut == PasteShortcut::ShiftInsert {
+            if let Err(err) = set_primary_clipboard(text) {
+                log::debug!("Failed to set primary clipboard: {err:#}");
+            }
+        }
         thread::sleep(Duration::from_millis(45));
 
-        self.emit_paste(is_terminal)
-            .context("failed to emit paste shortcut")?;
+        match shortcut {
+            PasteShortcut::CtrlShiftV => self.emit_paste(true),
+            PasteShortcut::CtrlV => self.emit_paste(false),
+            PasteShortcut::ShiftInsert => self.send_shift_insert(),
+        }
+        .context("failed to emit paste shortcut")?;
 
         // Allow target application time to read clipboard before restoring
         thread::sleep(Duration::from_millis(160));
@@ -392,27 +410,47 @@ impl TextInjector {
         Ok(())
     }
 
-    fn emit_paste(&mut self, is_terminal: bool) -> Result<()> {
-        if is_terminal {
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1)])?;
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0)])?;
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0)])?;
-        } else {
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 1)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_V.code(), 0)])?;
-            thread::sleep(Duration::from_millis(12));
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0)])?;
+    fn emit_chord(&mut self, modifiers: &[Key], key: Key) -> Result<()> {
+        for &m in modifiers {
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, m.code(), 1)])?;
+        }
+        thread::sleep(Duration::from_millis(12));
+        self.uinput.emit(&[InputEvent::new(EventType::KEY, key.code(), 1)])?;
+        thread::sleep(Duration::from_millis(12));
+        self.uinput.emit(&[InputEvent::new(EventType::KEY, key.code(), 0)])?;
+        thread::sleep(Duration::from_millis(12));
+        for &m in modifiers.iter().rev() {
+            self.uinput.emit(&[InputEvent::new(EventType::KEY, m.code(), 0)])?;
         }
         Ok(())
+    }
+
+    fn emit_paste(&mut self, is_terminal: bool) -> Result<()> {
+        if is_terminal {
+            self.emit_chord(&[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT], Key::KEY_V)
+        } else {
+            self.emit_chord(&[Key::KEY_LEFTCTRL], Key::KEY_V)
+        }
+    }
+
+    fn send_shift_insert(&mut self) -> Result<()> {
+        self.emit_chord(&[Key::KEY_LEFTSHIFT], Key::KEY_INSERT)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteShortcut {
+    CtrlV,
+    CtrlShiftV,
+    ShiftInsert,
+}
+
+fn choose_paste_shortcut(wayland: bool, active_window_class: Option<&str>) -> PasteShortcut {
+    match active_window_class {
+        Some(cls) if is_terminal_window_class(cls) => PasteShortcut::CtrlShiftV,
+        Some(_) => PasteShortcut::CtrlV,
+        None if wayland => PasteShortcut::ShiftInsert,
+        None => PasteShortcut::CtrlV,
     }
 }
 
@@ -420,6 +458,7 @@ const TERMINAL_WINDOW_CLASSES: &[&str] = &[
     "gnome-terminal",
     "org.gnome.terminal",
     "kgx",
+    "gnome-console",
     "org.gnome.console",
     "kitty",
     "alacritty",
@@ -438,6 +477,9 @@ const TERMINAL_WINDOW_CLASSES: &[&str] = &[
     "xfce4-terminal",
     "mate-terminal",
     "lxterminal",
+    "rio",
+    "tabby",
+    "warp",
 ];
 
 /// Returns `true` if `window_class` matches a known terminal emulator.
@@ -449,16 +491,6 @@ pub fn is_terminal_window_class(window_class: &str) -> bool {
     TERMINAL_WINDOW_CLASSES
         .iter()
         .any(|term| lower.contains(term))
-}
-
-fn is_active_window_terminal() -> bool {
-    detect_active_window_class()
-        .map(|cls| {
-            let is_term = is_terminal_window_class(&cls);
-            log::debug!("Active window class='{cls}', is_terminal={is_term}");
-            is_term
-        })
-        .unwrap_or(false)
 }
 
 fn detect_active_window_class() -> Option<String> {
@@ -577,18 +609,39 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+fn try_pipe_command(program: &str, args: &[&str], input: &str) -> bool {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+fn try_read_command(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).ok()
+    } else {
+        None
+    }
+}
+
 fn get_clipboard_text(cb: Option<&mut arboard::Clipboard>) -> Option<String> {
     if is_wayland() {
-        if let Ok(output) = Command::new("wl-paste")
-            .arg("--no-newline")
-            .stderr(Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                if let Ok(s) = String::from_utf8(output.stdout) {
-                    return Some(s);
-                }
-            }
+        if let Some(s) = try_read_command("wl-paste", &["--no-newline"]) {
+            return Some(s);
         }
     }
 
@@ -598,28 +651,23 @@ fn get_clipboard_text(cb: Option<&mut arboard::Clipboard>) -> Option<String> {
         }
     }
 
-    arboard::Clipboard::new()
+    if let Some(s) = arboard::Clipboard::new()
         .ok()
         .and_then(|mut tmp| tmp.get_text().ok())
+    {
+        return Some(s);
+    }
+
+    if let Some(s) = try_read_command("xclip", &["-selection", "clipboard", "-o"]) {
+        return Some(s);
+    }
+
+    try_read_command("xsel", &["-b", "-o"])
 }
 
 fn set_clipboard_text(cb: Option<&mut arboard::Clipboard>, text: &str) -> Result<()> {
-    if is_wayland() {
-        if let Ok(mut child) = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Ok(status) = child.wait() {
-                if status.success() {
-                    return Ok(());
-                }
-            }
-        }
+    if is_wayland() && try_pipe_command("wl-copy", &[], text) {
+        return Ok(());
     }
 
     if let Some(cb) = cb {
@@ -628,21 +676,12 @@ fn set_clipboard_text(cb: Option<&mut arboard::Clipboard>, text: &str) -> Result
         }
     }
 
-    if let Ok(mut child) = Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        if let Ok(status) = child.wait() {
-            if status.success() {
-                return Ok(());
-            }
-        }
+    if try_pipe_command("xclip", &["-selection", "clipboard"], text) {
+        return Ok(());
+    }
+
+    if try_pipe_command("xsel", &["-b", "-i"], text) {
+        return Ok(());
     }
 
     let mut tmp = arboard::Clipboard::new().context("failed to open arboard clipboard")?;
@@ -651,24 +690,55 @@ fn set_clipboard_text(cb: Option<&mut arboard::Clipboard>, text: &str) -> Result
     Ok(())
 }
 
+fn set_primary_clipboard(text: &str) -> Result<()> {
+    if is_wayland() && try_pipe_command("wl-copy", &["--primary"], text) {
+        return Ok(());
+    }
+
+    if try_pipe_command("xclip", &["-selection", "primary"], text) {
+        return Ok(());
+    }
+
+    if try_pipe_command("xsel", &["-p", "-i"], text) {
+        return Ok(());
+    }
+
+    Err(anyhow!(
+        "failed to set primary selection via wl-copy, xclip, or xsel"
+    ))
+}
+
 fn clear_clipboard(cb: Option<&mut arboard::Clipboard>) {
-    if is_wayland() {
-        if let Ok(status) = Command::new("wl-copy")
+    if is_wayland()
+        && Command::new("wl-copy")
             .arg("--clear")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-        {
-            if status.success() {
-                return;
-            }
+            .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+
+    if let Some(cb) = cb {
+        if cb.clear().is_ok() {
+            return;
+        }
+    } else if let Ok(mut tmp) = arboard::Clipboard::new() {
+        if tmp.clear().is_ok() {
+            return;
         }
     }
-    if let Some(cb) = cb {
-        let _ = cb.clear();
-    } else if let Ok(mut tmp) = arboard::Clipboard::new() {
-        let _ = tmp.clear();
+
+    if try_pipe_command("xclip", &["-selection", "clipboard"], "") {
+        return;
     }
+
+    let _ = Command::new("xsel")
+        .args(["-b", "-c"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]
@@ -751,6 +821,7 @@ mod tests {
             "gnome-terminal",
             "org.gnome.Terminal",
             "kgx",
+            "gnome-console",
             "org.gnome.Console",
             "kitty",
             "Alacritty",
@@ -761,6 +832,10 @@ mod tests {
             "tilix",
             "terminator",
             "herdr",
+            "ptyxis",
+            "rio",
+            "tabby",
+            "warp",
         ] {
             assert!(
                 is_terminal_window_class(term),
@@ -791,6 +866,34 @@ mod tests {
         assert_eq!(
             parse_json_string_field(r#"{"class": "kitty", "title": "bash"}"#, "class").as_deref(),
             Some("kitty")
+        );
+    }
+
+    #[test]
+    fn chooses_paste_shortcut_for_wayland_and_x11() {
+        assert_eq!(
+            choose_paste_shortcut(true, None),
+            PasteShortcut::ShiftInsert
+        );
+        assert_eq!(
+            choose_paste_shortcut(true, Some("ptyxis")),
+            PasteShortcut::CtrlShiftV
+        );
+        assert_eq!(
+            choose_paste_shortcut(true, Some("org.gnome.TextEditor")),
+            PasteShortcut::CtrlV
+        );
+        assert_eq!(
+            choose_paste_shortcut(false, None),
+            PasteShortcut::CtrlV
+        );
+        assert_eq!(
+            choose_paste_shortcut(false, Some("Alacritty")),
+            PasteShortcut::CtrlShiftV
+        );
+        assert_eq!(
+            choose_paste_shortcut(false, Some("code")),
+            PasteShortcut::CtrlV
         );
     }
 }
