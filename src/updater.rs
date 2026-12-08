@@ -114,23 +114,180 @@ pub fn parse_github_release_json(json_str: &str) -> Result<ReleaseInfo> {
     })
 }
 
-/// Fetches the latest release metadata from GitHub Releases API.
-pub fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+#[derive(Debug, Deserialize)]
+struct LatestManifest {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    deb_url: Option<String>,
+    #[serde(default)]
+    deb_name: Option<String>,
+    #[serde(default)]
+    sha256sums_url: Option<String>,
+}
+
+fn validate_optional_github_url(raw: Option<String>, field: &str) -> Result<Option<String>> {
+    match raw.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        Some(url) => {
+            if !is_trusted_github_url(&url) {
+                anyhow::bail!("Untrusted {field} URL in latest.json: {url}");
+            }
+            Ok(Some(url))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Parses static `latest.json` release manifest into `ReleaseInfo`.
+pub fn parse_latest_manifest_json(json_str: &str) -> Result<ReleaseInfo> {
+    let manifest: LatestManifest =
+        serde_json::from_str(json_str).context("failed to parse latest.json manifest")?;
+
+    let raw_tag = manifest.tag_name.trim();
+    let raw_ver = manifest.version.trim();
+    if raw_tag.is_empty() && raw_ver.is_empty() {
+        anyhow::bail!("latest.json missing both version and tag_name");
+    }
+
+    let version = if !raw_ver.is_empty() {
+        raw_ver.trim_start_matches(['v', 'V']).to_string()
+    } else {
+        raw_tag.trim_start_matches(['v', 'V']).to_string()
+    };
+    let tag_name = if !raw_tag.is_empty() {
+        raw_tag.to_string()
+    } else {
+        format!("v{version}")
+    };
+
+    let html_url = manifest.html_url.trim().to_string();
+    if !is_trusted_github_url(&html_url) {
+        anyhow::bail!("Untrusted html_url in latest.json: {html_url}");
+    }
+
+    let deb_url = validate_optional_github_url(manifest.deb_url, "deb_url")?;
+    let sha256sums_url = validate_optional_github_url(manifest.sha256sums_url, "sha256sums_url")?;
+    let deb_name = manifest.deb_name.as_deref().and_then(sanitize_deb_filename);
+
+    Ok(ReleaseInfo {
+        version,
+        tag_name,
+        notes: manifest.notes.trim().to_string(),
+        html_url,
+        deb_url,
+        deb_name,
+        sha256sums_url,
+    })
+}
+
+/// Parses a GitHub `/releases/latest` redirect `Location` header into `ReleaseInfo`.
+pub fn parse_release_from_redirect_location(repo: &str, location: &str) -> Result<ReleaseInfo> {
+    let trimmed = location.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if !is_trusted_github_url(trimmed) {
+            anyhow::bail!("Untrusted redirect Location URL: {trimmed}");
+        }
+    } else if !trimmed.starts_with('/') {
+        anyhow::bail!("Invalid redirect Location: {trimmed}");
+    }
+
+    let path = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let (_, tag) = path
+        .rsplit_once("/releases/tag/")
+        .with_context(|| format!("No release tag found in redirect Location: {trimmed}"))?;
+    let tag_name = tag.trim();
+    if tag_name.is_empty() || tag_name.contains('/') {
+        anyhow::bail!("Invalid release tag in redirect Location: {trimmed}");
+    }
+
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        anyhow::bail!("Empty version in release tag: {tag_name}");
+    }
+
+    let deb_name = sanitize_deb_filename(&format!("vibezap_{version}_amd64.deb"));
+    let deb_url = deb_name
+        .as_ref()
+        .map(|name| format!("https://github.com/{repo}/releases/download/{tag_name}/{name}"));
+
+    Ok(ReleaseInfo {
+        version,
+        tag_name: tag_name.to_string(),
+        notes: String::new(),
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag_name}"),
+        deb_url,
+        deb_name,
+        sha256sums_url: Some(format!(
+            "https://github.com/{repo}/releases/download/{tag_name}/SHA256SUMS"
+        )),
+    })
+}
+
+fn fetch_latest_release_via_manifest(repo: &str) -> Result<ReleaseInfo> {
+    let url = format!("https://github.com/{repo}/releases/latest/download/latest.json");
     let user_agent = format!("vibezap/{APP_VERSION}");
     let agent = http_agent(API_TIMEOUT);
     let mut resp = agent
         .get(&url)
         .header("User-Agent", &user_agent)
-        .header("Accept", "application/vnd.github+json")
         .call()
-        .with_context(|| format!("failed to query GitHub releases at {url}"))?;
+        .with_context(|| format!("failed to fetch latest.json from {url}"))?;
 
     let body = resp
         .body_mut()
         .read_to_string()
-        .context("failed to read GitHub release response body")?;
-    parse_github_release_json(&body)
+        .context("failed to read latest.json response body")?;
+    parse_latest_manifest_json(&body)
+}
+
+fn fetch_latest_release_via_redirect(repo: &str) -> Result<ReleaseInfo> {
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let user_agent = format!("vibezap/{APP_VERSION}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(API_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .new_agent();
+
+    let resp = agent
+        .get(&url)
+        .header("User-Agent", &user_agent)
+        .call()
+        .with_context(|| format!("failed to query GitHub releases redirect at {url}"))?;
+
+    let location = resp
+        .headers()
+        .get("Location")
+        .and_then(|v| v.to_str().ok())
+        .with_context(|| {
+            format!(
+                "missing Location header in GitHub releases redirect (status {})",
+                resp.status()
+            )
+        })?;
+
+    parse_release_from_redirect_location(repo, location)
+}
+
+/// Fetches the latest release metadata via GitHub CDN `latest.json`, falling back to
+/// the `/releases/latest` 302 redirect to avoid GitHub API IP rate limits.
+pub fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo> {
+    match fetch_latest_release_via_manifest(repo) {
+        Ok(release) => Ok(release),
+        Err(manifest_err) => fetch_latest_release_via_redirect(repo).with_context(|| {
+            format!("failed to fetch latest release (manifest error: {manifest_err})")
+        }),
+    }
 }
 
 /// Checks if a newer release is available compared to `APP_VERSION`.
@@ -445,5 +602,102 @@ mod tests {
             info.sha256sums_url.as_deref(),
             Some("https://example.com/SHA256SUMS")
         );
+    }
+
+    #[test]
+    fn parses_latest_manifest_json_and_validates_fields() {
+        let json = r###"{
+            "version": "0.2.2",
+            "tag_name": "v0.2.2",
+            "notes": "  ## Release v0.2.2\n- CDN updater manifest  ",
+            "html_url": "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.2",
+            "deb_url": "https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.2/vibezap_0.2.2_amd64.deb",
+            "deb_name": "vibezap_0.2.2_amd64.deb",
+            "sha256sums_url": "https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.2/SHA256SUMS"
+        }"###;
+
+        let info = parse_latest_manifest_json(json).unwrap();
+        assert_eq!(info.version, "0.2.2");
+        assert_eq!(info.tag_name, "v0.2.2");
+        assert_eq!(info.notes, "## Release v0.2.2\n- CDN updater manifest");
+        assert_eq!(
+            info.html_url,
+            "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.2"
+        );
+        assert_eq!(
+            info.deb_url.as_deref(),
+            Some("https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.2/vibezap_0.2.2_amd64.deb")
+        );
+        assert_eq!(info.deb_name.as_deref(), Some("vibezap_0.2.2_amd64.deb"));
+        assert_eq!(
+            info.sha256sums_url.as_deref(),
+            Some("https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.2/SHA256SUMS")
+        );
+
+        let bad_deb_name = r###"{
+            "version": "0.2.2",
+            "tag_name": "v0.2.2",
+            "notes": "",
+            "html_url": "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.2",
+            "deb_url": "https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.2/vibezap_0.2.2_amd64.deb",
+            "deb_name": "bad;name.deb",
+            "sha256sums_url": null
+        }"###;
+        let sanitized = parse_latest_manifest_json(bad_deb_name).unwrap();
+        assert_eq!(sanitized.deb_name, None);
+
+        let untrusted_url = r###"{
+            "version": "0.2.2",
+            "tag_name": "v0.2.2",
+            "notes": "",
+            "html_url": "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.2",
+            "deb_url": "https://evil.example.com/vibezap_0.2.2_amd64.deb",
+            "deb_name": "vibezap_0.2.2_amd64.deb",
+            "sha256sums_url": null
+        }"###;
+        assert!(parse_latest_manifest_json(untrusted_url).is_err());
+    }
+
+    #[test]
+    fn parses_release_from_redirect_location_variants() {
+        let full = parse_release_from_redirect_location(
+            "hungvvinfinity/vibezap",
+            "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.1",
+        )
+        .unwrap();
+        assert_eq!(full.version, "0.2.1");
+        assert_eq!(full.tag_name, "v0.2.1");
+        assert_eq!(full.notes, "");
+        assert_eq!(
+            full.html_url,
+            "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.2.1"
+        );
+        assert_eq!(full.deb_name.as_deref(), Some("vibezap_0.2.1_amd64.deb"));
+        assert_eq!(
+            full.deb_url.as_deref(),
+            Some("https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.1/vibezap_0.2.1_amd64.deb")
+        );
+        assert_eq!(
+            full.sha256sums_url.as_deref(),
+            Some("https://github.com/hungvvinfinity/vibezap/releases/download/v0.2.1/SHA256SUMS")
+        );
+
+        let relative = parse_release_from_redirect_location(
+            "hungvvinfinity/vibezap",
+            "/hungvvinfinity/vibezap/releases/tag/v0.2.1/",
+        )
+        .unwrap();
+        assert_eq!(relative, full);
+
+        assert!(parse_release_from_redirect_location(
+            "hungvvinfinity/vibezap",
+            "https://github.com/hungvvinfinity/vibezap/releases",
+        )
+        .is_err());
+        assert!(parse_release_from_redirect_location(
+            "hungvvinfinity/vibezap",
+            "https://evil.example.com/hungvvinfinity/vibezap/releases/tag/v0.2.1",
+        )
+        .is_err());
     }
 }
