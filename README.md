@@ -10,7 +10,7 @@ Lightweight, **CPU-only** (no GPU required), offline voice typing for **Vietname
   - **English (`[EN]`):** [`csukuangfj/sherpa-onnx-zipformer-small-en-2023-06-26`](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-small-en-2023-06-26) (INT8 Zipformer RNN-T).
 - **Minimalist Dynamic Island Pill:** Top-center floating indicator (non-focus-stealing `override_redirect` on X11/XWayland + D-Bus OSD fallback) with pulsing red mic aura, 7-bar reactive waveform, live timer, `[VI]`/`[EN]` badge, and emerald `PASTED` confirmation.
 - **Fast & Ergonomic UX:**
-  - **`Ctrl + \``**: Tap-to-Toggle recording (60s safety cap; Hold-to-Talk also available in tray/config).
+  - **`F9`** (hold 2s): Hold-to-Talk recording — quick tap does not trigger; hold for 2 seconds to start recording and release to transcribe & paste (60s safety cap; Tap-to-Toggle also available in tray/config).
   - **`Esc`**: Cancel recording without pasting.
   - **`Ctrl + Alt + L`**: Quick switch between Vietnamese and English.
   - **Smart Paste:** Auto-detects terminal windows (`Ctrl+Shift+V`) vs GUI apps (`Ctrl+V`) and restores your previous clipboard.

@@ -40,8 +40,8 @@ impl Language {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyMode {
-    #[default]
     Toggle,
+    #[default]
     HoldToTalk,
 }
 
@@ -81,6 +81,10 @@ pub enum ControlEvent {
     Quit,
 }
 
+fn default_hold_activation_delay_ms() -> u64 {
+    2000
+}
+
 /// Persisted user configuration (`~/.config/voxtype/config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +93,8 @@ pub struct AppConfig {
     pub hotkey_mode: HotkeyMode,
     pub hotkey: String,
     pub lang_hotkey: String,
+    #[serde(default = "default_hold_activation_delay_ms")]
+    pub hold_activation_delay_ms: u64,
     pub audio_cue: bool,
     pub model_dir: PathBuf,
 }
@@ -101,9 +107,10 @@ impl Default for AppConfig {
 
         Self {
             language: Language::Vi,
-            hotkey_mode: HotkeyMode::Toggle,
-            hotkey: "Ctrl+Grave".to_string(),
+            hotkey_mode: HotkeyMode::HoldToTalk,
+            hotkey: "F9".to_string(),
             lang_hotkey: "Ctrl+Alt+L".to_string(),
+            hold_activation_delay_ms: default_hold_activation_delay_ms(),
             audio_cue: true,
             model_dir,
         }
@@ -146,12 +153,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_uses_ctrl_grave_toggle_and_audio_cue() {
+    fn default_config_uses_f9_hold_to_talk_2s_and_audio_cue() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.language, Language::Vi);
-        assert_eq!(cfg.hotkey_mode, HotkeyMode::Toggle);
-        assert_eq!(cfg.hotkey, "Ctrl+Grave");
+        assert_eq!(cfg.hotkey_mode, HotkeyMode::HoldToTalk);
+        assert_eq!(cfg.hotkey, "F9");
+        assert_eq!(cfg.hold_activation_delay_ms, 2000);
         assert!(cfg.audio_cue);
+    }
+
+    #[test]
+    fn legacy_config_without_hold_delay_uses_default_2000ms() {
+        let toml_str = r#"
+language = "en"
+hotkey_mode = "hold_to_talk"
+hotkey = "F9"
+"#;
+        let cfg: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.language, Language::En);
+        assert_eq!(cfg.hotkey_mode, HotkeyMode::HoldToTalk);
+        assert_eq!(cfg.hotkey, "F9");
+        assert_eq!(cfg.hold_activation_delay_ms, 2000);
     }
 
     #[test]

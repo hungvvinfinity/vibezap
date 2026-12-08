@@ -3,7 +3,7 @@ use asr_engine::{read_wav_16k_mono, AsrEngine};
 use audio_input::AudioRecorder;
 use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use hotkey_inject::{HotkeyListener, TextInjector};
+use hotkey_inject::{HotkeyListener, HotkeyReleaseWaiter, TextInjector};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,6 +268,7 @@ fn run_coordinator_loop(
     mut cfg: AppConfig,
     ctrl_rx: Receiver<ControlEvent>,
     state_tx: Sender<AppState>,
+    release_waiter: Option<HotkeyReleaseWaiter>,
 ) {
     let mut recorder = match AudioRecorder::new() {
         Ok(r) => r,
@@ -286,7 +287,12 @@ fn run_coordinator_loop(
     };
 
     let mut injector = match TextInjector::new() {
-        Ok(i) => Some(i),
+        Ok(mut i) => {
+            if let Some(waiter) = release_waiter.clone() {
+                i.set_release_waiter(waiter);
+            }
+            Some(i)
+        }
         Err(err) => {
             log::warn!("TextInjector unavailable ({err:#}); transcription will log only");
             None
@@ -548,6 +554,9 @@ fn run_coordinator_loop(
             }
             ControlEvent::SetHotkeyMode(mode) => {
                 cfg.hotkey_mode = mode;
+                if let Some(waiter) = &release_waiter {
+                    waiter.set_hotkey_mode(mode);
+                }
                 let _ = cfg.save();
             }
             ControlEvent::SetAudioCue(enabled) => {
@@ -626,20 +635,26 @@ fn main() -> Result<()> {
         let _ = ctrl_c_tx.send(ControlEvent::Quit);
     });
 
-    let _hotkey_handle = match HotkeyListener::start(ctrl_tx.clone(), &cfg.hotkey, &cfg.lang_hotkey)
-    {
+    let hotkey_handle = match HotkeyListener::start_with_options(
+        ctrl_tx.clone(),
+        &cfg.hotkey,
+        &cfg.lang_hotkey,
+        cfg.hotkey_mode,
+        cfg.hold_activation_delay_ms,
+    ) {
         Ok(h) => Some(h),
         Err(err) => {
             log::warn!("Global hotkey listener unavailable ({err:#})");
             None
         }
     };
+    let release_waiter = hotkey_handle.as_ref().map(HotkeyListener::release_waiter);
 
     let coord_cfg = cfg.clone();
     let coord_handle = thread::Builder::new()
         .name("voxtype-coordinator".into())
         .spawn(move || {
-            run_coordinator_loop(coord_cfg, ctrl_rx, state_tx);
+            run_coordinator_loop(coord_cfg, ctrl_rx, state_tx, release_waiter);
         })
         .context("failed to spawn coordinator thread")?;
 
