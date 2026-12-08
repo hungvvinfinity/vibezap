@@ -1,8 +1,9 @@
-//! CPU-only, zero-CMake Rust ASR engine supporting Vietnamese and English Zipformer RNN-T models.
+//! CPU-only, zero-CMake Rust ASR engine supporting Vietnamese Zipformer RNN-T and English NeMo Parakeet TDT models.
 
 pub mod decoder;
 pub mod fbank;
 pub mod models;
+pub mod nemo_tdt;
 pub mod vad;
 
 use anyhow::{bail, Context, Result};
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::decoder::{TransducerModel, MIN_ENCODER_FRAMES};
-use crate::fbank::{FbankConfig, KaldiFbank};
+use crate::fbank::{FbankConfig, KaldiFbank, NemoFbank, NemoFbankConfig};
+use crate::nemo_tdt::NemoTdtModel;
 use crate::vad::{trim_silence, VadConfig};
 use std::borrow::Cow;
 
@@ -76,15 +78,21 @@ fn shared_ort_env() -> Result<Environment> {
     Ok(SHARED_ORT_ENV.get().cloned().unwrap_or(env))
 }
 
-/// CPU-only offline ASR engine backed by ONNX Runtime Zipformer RNN-T models.
+enum LoadedModel {
+    Zipformer(TransducerModel),
+    NemoTdt(NemoTdtModel),
+}
+
+/// CPU-only offline ASR engine backed by ONNX Runtime Zipformer RNN-T (VI) and NeMo Parakeet TDT (EN) models.
 pub struct AsrEngine {
     model_dir: PathBuf,
     ort_env: Environment,
     fbank: KaldiFbank,
+    nemo_fbank: NemoFbank,
     vad_config: VadConfig,
     vad_enabled: bool,
     intra_threads: usize,
-    loaded: HashMap<Language, TransducerModel>,
+    loaded: HashMap<Language, LoadedModel>,
 }
 
 impl AsrEngine {
@@ -102,6 +110,10 @@ impl AsrEngine {
             model_dir: model_dir.to_path_buf(),
             ort_env,
             fbank: KaldiFbank::new(FbankConfig::default()),
+            nemo_fbank: NemoFbank::new(NemoFbankConfig {
+                normalize_per_feature: false,
+                ..NemoFbankConfig::default()
+            }),
             vad_config: VadConfig::default(),
             vad_enabled: true,
             intra_threads,
@@ -149,7 +161,10 @@ impl AsrEngine {
         self.ensure_loaded(lang)?;
         let mut parts: Vec<String> = Vec::new();
         for chunk in chunks {
-            let features = self.fbank.compute(&chunk);
+            let features = match lang {
+                Language::En => self.nemo_fbank.compute(&chunk),
+                Language::Vi => self.fbank.compute(&chunk),
+            };
             if features.nrows() < MIN_ENCODER_FRAMES {
                 continue;
             }
@@ -157,18 +172,16 @@ impl AsrEngine {
                 .loaded
                 .get_mut(&lang)
                 .context("model should be loaded")?;
-            let text = model.transcribe_features(features.view())?;
+            let text = match model {
+                LoadedModel::Zipformer(m) => m.transcribe_features(features.view())?,
+                LoadedModel::NemoTdt(m) => m.transcribe_features(features.view())?,
+            };
             let trimmed_part = text.trim();
             if !trimmed_part.is_empty() {
                 parts.push(trimmed_part.to_string());
             }
         }
-        let joined = parts.join(" ");
-        if lang == Language::En {
-            Ok(normalize_en_casing(&joined))
-        } else {
-            Ok(joined)
-        }
+        Ok(parts.join(" "))
     }
 
     /// Reads a WAV file via `hound` (16 kHz mono/stereo PCM or float) and transcribes it.
@@ -189,35 +202,17 @@ impl AsrEngine {
             );
         }
         let paths = models::model_paths(&self.model_dir, lang);
-        let model = TransducerModel::load(&self.ort_env, &paths, self.intra_threads)?;
+        let model = match lang {
+            Language::En => {
+                LoadedModel::NemoTdt(NemoTdtModel::load(&self.ort_env, &paths, self.intra_threads)?)
+            }
+            Language::Vi => {
+                LoadedModel::Zipformer(TransducerModel::load(&self.ort_env, &paths, self.intra_threads)?)
+            }
+        };
         self.loaded.insert(lang, model);
         Ok(())
     }
-}
-
-/// Converts ALL-CAPS English ASR output into sentence-case (capitalizing the
-/// first character and standalone `I` / `I'...` contractions).
-pub(crate) fn normalize_en_casing(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let mut out = Vec::new();
-    for (idx, word) in trimmed.split_whitespace().enumerate() {
-        let lower = word.to_lowercase();
-        let formatted = if idx == 0 || lower == "i" || lower.starts_with("i'") {
-            let mut chars = lower.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => lower,
-            }
-        } else {
-            lower
-        };
-        out.push(formatted);
-    }
-    out.join(" ")
 }
 
 /// Splits audio >25s into chunks within Zipformer's positional encoding window,
@@ -571,23 +566,5 @@ mod tests {
         let tiny_clip = vec![0.2_f32; 400];
         assert_eq!(engine.transcribe(&tiny_clip, Language::En).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn normalize_en_casing_formats_all_caps_to_sentence_case() {
-        assert_eq!(normalize_en_casing(""), "");
-        assert_eq!(normalize_en_casing("   "), "");
-        assert_eq!(
-            normalize_en_casing("HELLO WORLD"),
-            "Hello world"
-        );
-        assert_eq!(
-            normalize_en_casing("I THINK I'M READY AND I'LL DO IT"),
-            "I think I'm ready and I'll do it"
-        );
-        assert_eq!(
-            normalize_en_casing("THIS IS IN THE FILE"),
-            "This is in the file"
-        );
     }
 }

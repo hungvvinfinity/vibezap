@@ -28,14 +28,7 @@ fn e2e_download_and_transcribe_en_and_vi() {
     // Download official English test WAV from sherpa-onnx-zipformer-small-en-2023-06-26
     let wav_path = cache_dir.join("en_0.wav");
     if !wav_path.exists() {
-        let agent = ureq::Agent::config_builder()
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .build(),
-            )
-            .build()
-            .new_agent();
+        let agent = ureq::Agent::new_with_defaults();
         let resp = agent
             .get("https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-small-en-2023-06-26/resolve/main/test_wavs/0.wav")
             .call()
@@ -46,10 +39,15 @@ fn e2e_download_and_transcribe_en_and_vi() {
     }
 
     let en_samples = read_wav_16k_mono(&wav_path).expect("read 0.wav");
+    let audio_secs = en_samples.len() as f64 / 16_000.0;
+
+    let en_start = std::time::Instant::now();
     let en_text = engine
         .transcribe(&en_samples, Language::En)
         .expect("English transcribe should succeed");
-    eprintln!("EN transcript: {en_text}");
+    let en_elapsed = en_start.elapsed().as_secs_f64();
+    let en_rtf = en_elapsed / audio_secs;
+    eprintln!("EN transcript ({en_elapsed:.3}s, RTF {en_rtf:.3}): {en_text}");
     let en_lower = en_text.to_lowercase();
     assert!(
         en_lower.contains("nightfall") && en_lower.contains("lamps"),
@@ -57,8 +55,11 @@ fn e2e_download_and_transcribe_en_and_vi() {
     );
 
     // Verify Vietnamese model loads and runs cleanly on non-silent audio
+    let vi_start = std::time::Instant::now();
     let vi_text = engine
         .transcribe(&en_samples, Language::Vi)
         .expect("Vietnamese transcribe should load and execute cleanly");
-    eprintln!("VI model smoke output: {vi_text:?}");
+    let vi_elapsed = vi_start.elapsed().as_secs_f64();
+    let vi_rtf = vi_elapsed / audio_secs;
+    eprintln!("VI model smoke output ({vi_elapsed:.3}s, RTF {vi_rtf:.3}): {vi_text:?}");
 }
