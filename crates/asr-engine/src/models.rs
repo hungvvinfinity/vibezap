@@ -60,24 +60,24 @@ const VI_FILES: &[ModelFileSpec] = &[
 
 const EN_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
-        remote_path: "encoder-epoch-99-avg-1.int8.onnx",
+        remote_path: "encoder-epoch-30-avg-1.int8.onnx",
         local_name: "encoder.int8.onnx",
-        approx_bytes: 26_015_366,
+        approx_bytes: 72_850_738,
     },
     ModelFileSpec {
-        remote_path: "decoder-epoch-99-avg-1.int8.onnx",
+        remote_path: "decoder-epoch-30-avg-1.int8.onnx",
         local_name: "decoder.int8.onnx",
-        approx_bytes: 1_307_236,
+        approx_bytes: 540_688,
     },
     ModelFileSpec {
-        remote_path: "joiner-epoch-99-avg-1.int8.onnx",
+        remote_path: "joiner-epoch-30-avg-1.int8.onnx",
         local_name: "joiner.int8.onnx",
-        approx_bytes: 259_335,
+        approx_bytes: 259_417,
     },
     ModelFileSpec {
         remote_path: "tokens.txt",
         local_name: "tokens.txt",
-        approx_bytes: 5_048,
+        approx_bytes: 5_020,
     },
 ];
 
@@ -90,8 +90,8 @@ const MODEL_SPECS: &[ModelSpec] = &[
     },
     ModelSpec {
         lang: Language::En,
-        subdir: "en",
-        base_url: "https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-small-en-2023-06-26/resolve/main",
+        subdir: "en-gigaspeech",
+        base_url: "https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-gigaspeech-2023-12-12/resolve/main",
         files: EN_FILES,
     },
 ];

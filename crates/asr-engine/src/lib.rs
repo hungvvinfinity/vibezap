@@ -163,7 +163,12 @@ impl AsrEngine {
                 parts.push(trimmed_part.to_string());
             }
         }
-        Ok(parts.join(" "))
+        let joined = parts.join(" ");
+        if lang == Language::En {
+            Ok(normalize_en_casing(&joined))
+        } else {
+            Ok(joined)
+        }
     }
 
     /// Reads a WAV file via `hound` (16 kHz mono/stereo PCM or float) and transcribes it.
@@ -188,6 +193,31 @@ impl AsrEngine {
         self.loaded.insert(lang, model);
         Ok(())
     }
+}
+
+/// Converts ALL-CAPS English ASR output into sentence-case (capitalizing the
+/// first character and standalone `I` / `I'...` contractions).
+pub(crate) fn normalize_en_casing(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut out = Vec::new();
+    for (idx, word) in trimmed.split_whitespace().enumerate() {
+        let lower = word.to_lowercase();
+        let formatted = if idx == 0 || lower == "i" || lower.starts_with("i'") {
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => lower,
+            }
+        } else {
+            lower
+        };
+        out.push(formatted);
+    }
+    out.join(" ")
 }
 
 /// Splits audio >25s into chunks within Zipformer's positional encoding window,
@@ -541,5 +571,23 @@ mod tests {
         let tiny_clip = vec![0.2_f32; 400];
         assert_eq!(engine.transcribe(&tiny_clip, Language::En).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_en_casing_formats_all_caps_to_sentence_case() {
+        assert_eq!(normalize_en_casing(""), "");
+        assert_eq!(normalize_en_casing("   "), "");
+        assert_eq!(
+            normalize_en_casing("HELLO WORLD"),
+            "Hello world"
+        );
+        assert_eq!(
+            normalize_en_casing("I THINK I'M READY AND I'LL DO IT"),
+            "I think I'm ready and I'll do it"
+        );
+        assert_eq!(
+            normalize_en_casing("THIS IS IN THE FILE"),
+            "This is in the file"
+        );
     }
 }

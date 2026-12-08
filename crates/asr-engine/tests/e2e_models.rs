@@ -50,8 +50,9 @@ fn e2e_download_and_transcribe_en_and_vi() {
         .transcribe(&en_samples, Language::En)
         .expect("English transcribe should succeed");
     eprintln!("EN transcript: {en_text}");
+    let en_lower = en_text.to_lowercase();
     assert!(
-        en_text.contains("NIGHTFALL") && en_text.contains("LAMPS"),
+        en_lower.contains("nightfall") && en_lower.contains("lamps"),
         "unexpected English transcript: {en_text:?}"
     );
 
