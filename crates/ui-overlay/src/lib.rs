@@ -408,7 +408,7 @@ mod tests {
         };
         let t = tray::VoxtypeTray::new(tx, &cfg);
         let menu = ksni::Tray::menu(&t);
-        assert_eq!(menu.len(), 9);
+        assert_eq!(menu.len(), 10);
     }
 
     #[test]

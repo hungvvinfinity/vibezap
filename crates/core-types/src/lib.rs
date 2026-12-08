@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Application version displayed in the tray menu and CLI.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Supported speech recognition languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

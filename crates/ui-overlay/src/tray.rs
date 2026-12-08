@@ -1,4 +1,4 @@
-use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language};
+use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language, APP_VERSION};
 use crossbeam_channel::Sender;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
@@ -145,7 +145,7 @@ impl Tray for VoxtypeTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: "Voxtype".to_string(),
+            title: format!("VoxType v{APP_VERSION}"),
             description: format_status_label(&self.state, self.language),
             ..Default::default()
         }
@@ -162,6 +162,12 @@ impl Tray for VoxtypeTray {
         };
 
         vec![
+            StandardItem {
+                label: format!("VoxType v{APP_VERSION}"),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: format_status_label(&self.state, self.language),
                 enabled: false,
