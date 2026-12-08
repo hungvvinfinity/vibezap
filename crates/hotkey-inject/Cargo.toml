@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 core-types = { path = "../core-types" }
 anyhow = "1.0"
-arboard = "3.4"
+arboard = { version = "3.4", default-features = false }
 crossbeam-channel = "0.5"
 evdev = "0.12"
 log = "0.4"

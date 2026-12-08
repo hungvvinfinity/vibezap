@@ -24,6 +24,13 @@ ui-overlay = { path = "crates/ui-overlay" }
 anyhow = "1.0"
 crossbeam-channel = "0.5"
 directories = "5.0"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"
 ctrlc = "3.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+panic = "unwind"

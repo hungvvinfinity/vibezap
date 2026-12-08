@@ -9,8 +9,8 @@ directories = "5.0"
 anyhow = "1.0"
 crossbeam-channel = "0.5"
 log = "0.4"
-ksni = { version = "0.3", features = ["blocking"] }
-winit = "0.30"
-softbuffer = "0.4"
-tiny-skia = "0.11"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 notify-rust = "4"
