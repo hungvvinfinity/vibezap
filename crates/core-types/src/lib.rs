@@ -63,6 +63,8 @@ pub enum AppState {
     Recording { lang: Language, rms: f32 },
     Transcribing { lang: Language },
     Done { text_preview: String },
+    UpdateAvailable { version: String },
+    Shutdown,
     Error(String),
 }
 
@@ -78,11 +80,17 @@ pub enum ControlEvent {
     SetAudioCue(bool),
     SetAutostart(bool),
     DownloadModels,
+    CheckForUpdates,
+    PromptAndApplyUpdate,
     Quit,
 }
 
 fn default_hold_activation_delay_ms() -> u64 {
     2000
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 /// Persisted user configuration (`~/.config/voxtype/config.toml`).
@@ -96,6 +104,8 @@ pub struct AppConfig {
     #[serde(default = "default_hold_activation_delay_ms")]
     pub hold_activation_delay_ms: u64,
     pub audio_cue: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     pub model_dir: PathBuf,
 }
 
@@ -112,6 +122,7 @@ impl Default for AppConfig {
             lang_hotkey: "Ctrl+Alt+L".to_string(),
             hold_activation_delay_ms: default_hold_activation_delay_ms(),
             audio_cue: true,
+            auto_check_updates: default_auto_check_updates(),
             model_dir,
         }
     }
@@ -160,6 +171,7 @@ mod tests {
         assert_eq!(cfg.hotkey, "F9");
         assert_eq!(cfg.hold_activation_delay_ms, 2000);
         assert!(cfg.audio_cue);
+        assert!(cfg.auto_check_updates);
     }
 
     #[test]

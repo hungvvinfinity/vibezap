@@ -348,7 +348,11 @@ pub fn render_pill(pixmap: &mut Pixmap, visual: &PillVisualState) {
                 Color::from_rgba8(167, 243, 208, 255),
             );
         }
-        AppState::Idle | AppState::SyncLanguage(_) | AppState::Error(_) => {}
+        AppState::Idle
+        | AppState::SyncLanguage(_)
+        | AppState::Error(_)
+        | AppState::UpdateAvailable { .. }
+        | AppState::Shutdown => {}
     }
 }
 

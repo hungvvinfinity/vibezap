@@ -140,11 +140,6 @@ pub fn ensure_models(model_dir: &Path, mut on_progress: impl FnMut(&str, f32)) -
 
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(600)))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .build(),
-        )
         .build()
         .new_agent();
 

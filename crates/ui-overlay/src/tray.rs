@@ -7,7 +7,12 @@ use ksni::{Icon, MenuItem, Status, ToolTip, Tray};
 /// Formats the tray status label in English for the current `AppState` and `Language`.
 pub fn format_status_label(state: &AppState, lang: Language) -> String {
     match state {
-        AppState::Idle | AppState::SyncLanguage(_) => format!("Status: Ready ({})", lang.as_code()),
+        AppState::Idle
+        | AppState::SyncLanguage(_)
+        | AppState::UpdateAvailable { .. }
+        | AppState::Shutdown => {
+            format!("Status: Ready ({})", lang.as_code())
+        }
         AppState::Recording { lang, .. } => {
             format!("Status: Recording ({})", lang.as_code())
         }
@@ -35,7 +40,11 @@ pub fn format_status_label(state: &AppState, lang: Language) -> String {
 pub fn render_tray_icon(state: &AppState) -> Icon {
     const SIZE: i32 = 22;
     let (r, g, b) = match state {
-        AppState::Idle | AppState::SyncLanguage(_) | AppState::Done { .. } => (228u8, 228u8, 231u8), // neutral light
+        AppState::Idle
+        | AppState::SyncLanguage(_)
+        | AppState::Done { .. }
+        | AppState::UpdateAvailable { .. }
+        | AppState::Shutdown => (228u8, 228u8, 231u8), // neutral light
         AppState::Recording { .. } => (239u8, 68u8, 68u8),              // red
         AppState::Transcribing { .. } => (56u8, 189u8, 248u8),          // sky blue
         AppState::Downloading { .. } => (34u8, 211u8, 238u8),           // cyan
@@ -99,6 +108,7 @@ pub struct VoxtypeTray {
     pub hotkey_mode: HotkeyMode,
     pub audio_cue: bool,
     pub autostart: bool,
+    pub available_update_version: Option<String>,
     pub ctrl_tx: Sender<ControlEvent>,
 }
 
@@ -110,6 +120,7 @@ impl VoxtypeTray {
             hotkey_mode: initial_cfg.hotkey_mode,
             audio_cue: initial_cfg.audio_cue,
             autostart: is_autostart_enabled(),
+            available_update_version: None,
             ctrl_tx,
         }
     }
@@ -159,6 +170,26 @@ impl Tray for VoxtypeTray {
         let mode_idx = match self.hotkey_mode {
             HotkeyMode::Toggle => 0,
             HotkeyMode::HoldToTalk => 1,
+        };
+
+        let update_item = if let Some(ref ver) = self.available_update_version {
+            StandardItem {
+                label: format!("Update Available (v{ver})..."),
+                activate: Box::new(|this: &mut Self| {
+                    this.send_ctrl(ControlEvent::PromptAndApplyUpdate);
+                }),
+                ..Default::default()
+            }
+            .into()
+        } else {
+            StandardItem {
+                label: "Check for Updates...".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    this.send_ctrl(ControlEvent::CheckForUpdates);
+                }),
+                ..Default::default()
+            }
+            .into()
         };
 
         vec![
@@ -256,6 +287,7 @@ impl Tray for VoxtypeTray {
                 ..Default::default()
             }
             .into(),
+            update_item,
             StandardItem {
                 label: "Quit".to_string(),
                 activate: Box::new(|this: &mut Self| {

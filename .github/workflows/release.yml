@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:20.04
+    steps:
+      - name: Install Ubuntu 20.04 build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y \
+            curl ca-certificates git build-essential pkg-config \
+            libasound2-dev libudev-dev tar xz-utils binutils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Fetch ONNX Runtime & run workspace tests
+        run: |
+          ./scripts/fetch-ort.sh
+          cargo test --workspace --locked
+
+      - name: Build .deb package & tarball
+        run: |
+          ./scripts/build-deb.sh
+          VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          mkdir -p target/tar-staging
+          cp target/release/voxtype target/tar-staging/voxtype
+          cp target/ort/libonnxruntime.so target/tar-staging/libonnxruntime.so
+          tar -czf target/voxtype-linux-x86_64.tar.gz -C target/tar-staging voxtype libonnxruntime.so
+          cp target/release/voxtype target/voxtype-linux-x86_64
+          (cd target && sha256sum "voxtype_${VERSION}_amd64.deb" "voxtype-linux-x86_64.tar.gz" "voxtype-linux-x86_64" > SHA256SUMS)
+
+      - name: Verify Ubuntu 20.04 ABI compatibility
+        run: |
+          for bin in target/release/voxtype target/ort/libonnxruntime.so; do
+            echo "Checking $bin..."
+            if readelf -d "$bin" | grep -E 'libssl\.so|libcrypto\.so'; then
+              echo "Error: $bin unexpectedly links OpenSSL" >&2
+              exit 1
+            fi
+            bad_glibc="$(objdump -T "$bin" | awk '/GLIBC_[0-9]+\.[0-9]+/ && $0 !~ / w / { for(i=1;i<=NF;i++) if($i ~ /^GLIBC_/) print $i }' | tr -d '()' | sort -uV | awk -F_ '{ split($2, v, "."); if ((v[1]*1000 + v[2]) > 2031) print }')"
+            if [ -n "$bad_glibc" ]; then
+              echo "Error: $bin requires GLIBC > 2.31: $bad_glibc" >&2
+              exit 1
+            fi
+            bad_glibcxx="$( (objdump -T "$bin" | grep -oE 'GLIBCXX_3\.4\.[0-9]+' || true) | sort -uV | awk -F. '$3 > 28')"
+            if [ -n "$bad_glibcxx" ]; then
+              echo "Error: $bin requires GLIBCXX > 3.4.28: $bad_glibcxx" >&2
+              exit 1
+            fi
+          done
+
+      - name: Smoke test .deb install on Ubuntu 20.04
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends -o Acquire::Retries=5 ./target/voxtype_*_amd64.deb
+          voxtype --help
+          ldd /usr/bin/voxtype
+          ldd /usr/lib/voxtype/libonnxruntime.so
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/voxtype_*_amd64.deb
+            target/voxtype-linux-x86_64.tar.gz
+            target/voxtype-linux-x86_64
+            target/SHA256SUMS

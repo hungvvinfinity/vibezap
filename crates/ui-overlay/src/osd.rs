@@ -5,7 +5,10 @@ use notify_rust::{Notification, Timeout, Urgency};
 /// Returns `None` for `Idle`.
 pub fn format_state_osd(state: &AppState) -> Option<(&'static str, String, u32)> {
     match state {
-        AppState::Idle | AppState::SyncLanguage(_) => None,
+        AppState::Idle
+        | AppState::SyncLanguage(_)
+        | AppState::UpdateAvailable { .. }
+        | AppState::Shutdown => None,
         AppState::Recording { lang, .. } => Some((
             "Voxtype — Recording",
             format!("Listening ({}) [{}]", lang.display_name(), lang.as_code()),
@@ -19,7 +22,7 @@ pub fn format_state_osd(state: &AppState) -> Option<(&'static str, String, u32)>
         AppState::Downloading { model, progress } => {
             let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             Some((
-                "Voxtype — Downloading Models",
+                "Voxtype — Downloading",
                 format!("Downloading {} ({}%)", model, pct),
                 5000,
             ))
@@ -55,7 +58,10 @@ impl OsdNotifier {
     /// When `fallback_all` is `true` (e.g. when the floating pill window is unavailable),
     /// active states (`Recording`, `Transcribing`, `Downloading`, `Error`) are shown.
     pub fn notify_state(&mut self, state: &AppState, fallback_all: bool) {
-        if matches!(state, AppState::Idle | AppState::SyncLanguage(_)) {
+        if matches!(
+            state,
+            AppState::Idle | AppState::SyncLanguage(_) | AppState::UpdateAvailable { .. }
+        ) {
             self.last_key = None;
             return;
         }

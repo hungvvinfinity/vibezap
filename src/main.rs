@@ -1,23 +1,27 @@
+mod updater;
+
 use anyhow::{Context, Result};
 use asr_engine::{read_wav_16k_mono, AsrEngine};
 use audio_input::AudioRecorder;
-use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language};
+use core_types::{AppConfig, AppState, ControlEvent, HotkeyMode, Language, APP_VERSION};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use hotkey_inject::{HotkeyListener, HotkeyReleaseWaiter, TextInjector};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDING_DURATION: Duration = Duration::from_secs(60);
 const RMS_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Debug)]
 enum CliAction {
     RunDaemon,
     DownloadModels,
+    CheckUpdate,
     TestWav { path: PathBuf, lang: Language },
 }
 
@@ -35,12 +39,14 @@ fn parse_cli_args() -> Result<CliAction> {
                      Usage:\n  \
                        voxtype                        Run tray & hotkey daemon\n  \
                        voxtype --download-models      Download VI & EN ONNX models and exit\n  \
+                       voxtype --check-update         Check GitHub Releases for a newer version\n  \
                        voxtype --test-wav <FILE>      Transcribe a WAV file and print text\n  \
                        voxtype --lang <vi|en>         Language for --test-wav (default: vi)"
                 );
                 std::process::exit(0);
             }
             "--download-models" => download_only = true,
+            "--check-update" => return Ok(CliAction::CheckUpdate),
             "--test-wav" => {
                 let p = args
                     .next()
@@ -197,6 +203,7 @@ fn desktop_entry_contents(exec_path: &str) -> String {
          Name=VoxType\n\
          Comment=Lightweight CPU-only Vietnamese & English voice typing\n\
          Exec=\"{exec_path}\"\n\
+         Icon=voxtype\n\
          Terminal=false\n\
          Categories=Utility;Audio;\n\
          StartupNotify=false\n"
@@ -204,6 +211,9 @@ fn desktop_entry_contents(exec_path: &str) -> String {
 }
 
 fn ensure_desktop_launcher() {
+    if Path::new("/usr/share/applications/voxtype.desktop").exists() {
+        return;
+    }
     let Some(base) = directories::BaseDirs::new() else {
         return;
     };
@@ -222,9 +232,13 @@ fn set_autostart_enabled(enabled: bool) -> Result<()> {
     let desktop_path = autostart_dir.join("voxtype.desktop");
     if enabled {
         std::fs::create_dir_all(&autostart_dir)?;
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "voxtype".to_string());
+        let exe = if updater::is_installed_via_deb() {
+            "/usr/bin/voxtype".to_string()
+        } else {
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "voxtype".to_string())
+        };
         std::fs::write(desktop_path, desktop_entry_contents(&exe))?;
     } else if desktop_path.exists() {
         std::fs::remove_file(desktop_path)?;
@@ -264,11 +278,147 @@ fn spawn_model_download(
         .ok();
 }
 
+fn send_desktop_notice(summary: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["--app-name=Voxtype", summary, body])
+        .status();
+}
+
+fn spawn_auto_update_checker(
+    latest_release: Arc<Mutex<Option<updater::ReleaseInfo>>>,
+    state_tx: Sender<AppState>,
+) {
+    thread::Builder::new()
+        .name("voxtype-update-checker".into())
+        .spawn(move || {
+            let mut notified_version: Option<String> = None;
+            thread::sleep(Duration::from_secs(5));
+            loop {
+                match updater::check_for_update(updater::DEFAULT_GITHUB_REPO) {
+                    Ok(Some(release)) => {
+                        let ver = release.version.clone();
+                        if let Ok(mut guard) = latest_release.lock() {
+                            *guard = Some(release);
+                        }
+                        let _ = state_tx.send(AppState::UpdateAvailable {
+                            version: ver.clone(),
+                        });
+                        if notified_version.as_deref() != Some(ver.as_str()) {
+                            send_desktop_notice(
+                                &format!("VoxType v{ver} Available"),
+                                "Click 'Update Available' in the tray menu to view release notes and update.",
+                            );
+                            notified_version = Some(ver);
+                        }
+                    }
+                    Ok(None) => log::debug!("VoxType is up to date (v{APP_VERSION})"),
+                    Err(err) => log::debug!("Background update check failed: {err:#}"),
+                }
+                thread::sleep(UPDATE_CHECK_INTERVAL);
+            }
+        })
+        .ok();
+}
+
+fn prompt_and_apply_update(
+    release: updater::ReleaseInfo,
+    state_tx: Sender<AppState>,
+    ctrl_tx: Sender<ControlEvent>,
+    updating_flag: Arc<AtomicBool>,
+    restart_after_exit: Arc<AtomicBool>,
+) {
+    if updating_flag.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::Builder::new()
+        .name("voxtype-update-apply".into())
+        .spawn(move || {
+            let confirmed = updater::show_release_notes_and_confirm(APP_VERSION, &release)
+                .unwrap_or(false);
+            if confirmed {
+                if updater::is_installed_via_deb() && release.deb_url.is_some() {
+                    let ver_label = format!("v{}", release.version);
+                    let tx_prog = state_tx.clone();
+                    match updater::download_and_install_deb(&release, |progress| {
+                        let _ = tx_prog.try_send(AppState::Downloading {
+                            model: ver_label.clone(),
+                            progress,
+                        });
+                    }) {
+                        Ok(updater::InstallOutcome::Installed) => {
+                            let _ = state_tx.send(AppState::Idle);
+                            send_desktop_notice(
+                                "VoxType Updated",
+                                &format!("Updated to v{}. Restarting...", release.version),
+                            );
+                            restart_after_exit.store(true, Ordering::SeqCst);
+                            let _ = ctrl_tx.send(ControlEvent::Quit);
+                        }
+                        Ok(updater::InstallOutcome::Cancelled) => {
+                            let _ = state_tx.send(AppState::Idle);
+                        }
+                        Err(err) => {
+                            log::error!("Update failed: {err:#}");
+                            let _ = state_tx.send(AppState::Error(format!("Update failed: {err}")));
+                        }
+                    }
+                } else {
+                    updater::open_release_page(&release);
+                }
+            }
+            updating_flag.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
+fn spawn_manual_update_check(
+    latest_release: Arc<Mutex<Option<updater::ReleaseInfo>>>,
+    state_tx: Sender<AppState>,
+    ctrl_tx: Sender<ControlEvent>,
+    updating_flag: Arc<AtomicBool>,
+    restart_after_exit: Arc<AtomicBool>,
+) {
+    thread::Builder::new()
+        .name("voxtype-update-manual".into())
+        .spawn(move || {
+            match updater::check_for_update(updater::DEFAULT_GITHUB_REPO) {
+                Ok(Some(release)) => {
+                    let ver = release.version.clone();
+                    if let Ok(mut guard) = latest_release.lock() {
+                        *guard = Some(release.clone());
+                    }
+                    let _ = state_tx.send(AppState::UpdateAvailable { version: ver });
+                    prompt_and_apply_update(
+                        release,
+                        state_tx,
+                        ctrl_tx,
+                        updating_flag,
+                        restart_after_exit,
+                    );
+                }
+                Ok(None) => {
+                    send_desktop_notice(
+                        "VoxType Up to Date",
+                        &format!("You are running the latest version (v{APP_VERSION})."),
+                    );
+                }
+                Err(err) => {
+                    log::warn!("Manual update check failed: {err:#}");
+                    send_desktop_notice("Update Check Failed", &format!("{err}"));
+                }
+            }
+        })
+        .ok();
+}
+
 fn run_coordinator_loop(
     mut cfg: AppConfig,
     ctrl_rx: Receiver<ControlEvent>,
+    ctrl_tx: Sender<ControlEvent>,
     state_tx: Sender<AppState>,
     release_waiter: Option<HotkeyReleaseWaiter>,
+    latest_release: Arc<Mutex<Option<updater::ReleaseInfo>>>,
+    restart_after_exit: Arc<AtomicBool>,
 ) {
     let mut recorder = match AudioRecorder::new() {
         Ok(r) => r,
@@ -300,6 +450,7 @@ fn run_coordinator_loop(
     };
 
     let downloading_flag = Arc::new(AtomicBool::new(false));
+    let updating_flag = Arc::new(AtomicBool::new(false));
     if !asr.models_ready() {
         spawn_model_download(cfg.model_dir.clone(), state_tx.clone(), Arc::clone(&downloading_flag));
     }
@@ -575,6 +726,35 @@ fn run_coordinator_loop(
                     Arc::clone(&downloading_flag),
                 );
             }
+            ControlEvent::CheckForUpdates => {
+                spawn_manual_update_check(
+                    Arc::clone(&latest_release),
+                    state_tx.clone(),
+                    ctrl_tx.clone(),
+                    Arc::clone(&updating_flag),
+                    Arc::clone(&restart_after_exit),
+                );
+            }
+            ControlEvent::PromptAndApplyUpdate => {
+                let cached = latest_release.lock().ok().and_then(|g| g.clone());
+                if let Some(release) = cached {
+                    prompt_and_apply_update(
+                        release,
+                        state_tx.clone(),
+                        ctrl_tx.clone(),
+                        Arc::clone(&updating_flag),
+                        Arc::clone(&restart_after_exit),
+                    );
+                } else {
+                    spawn_manual_update_check(
+                        Arc::clone(&latest_release),
+                        state_tx.clone(),
+                        ctrl_tx.clone(),
+                        Arc::clone(&updating_flag),
+                        Arc::clone(&restart_after_exit),
+                    );
+                }
+            }
             ControlEvent::Quit => {
                 if is_recording {
                     let _ = recorder.stop();
@@ -583,6 +763,7 @@ fn run_coordinator_loop(
             }
         }
     }
+    let _ = state_tx.send(AppState::Shutdown);
 }
 
 fn main() -> Result<()> {
@@ -596,6 +777,20 @@ fn main() -> Result<()> {
                 log::info!("Downloading {model}: {pct}%");
             })?;
             println!("Models ready at {}", cfg.model_dir.display());
+            return Ok(());
+        }
+        CliAction::CheckUpdate => {
+            let release = updater::fetch_latest_release(updater::DEFAULT_GITHUB_REPO)?;
+            println!("Current version: v{APP_VERSION}");
+            println!("Latest release:  v{}", release.version);
+            if updater::is_newer_version(APP_VERSION, &release.version) {
+                println!("Status: Update available ({})", release.html_url);
+                if !release.notes.is_empty() {
+                    println!("\nRelease Notes:\n{}", release.notes);
+                }
+            } else {
+                println!("Status: Up to date");
+            }
             return Ok(());
         }
         CliAction::TestWav { path, lang } => {
@@ -650,16 +845,38 @@ fn main() -> Result<()> {
     };
     let release_waiter = hotkey_handle.as_ref().map(HotkeyListener::release_waiter);
 
+    let latest_release: Arc<Mutex<Option<updater::ReleaseInfo>>> = Arc::new(Mutex::new(None));
+    let restart_after_exit = Arc::new(AtomicBool::new(false));
+    if cfg.auto_check_updates {
+        spawn_auto_update_checker(Arc::clone(&latest_release), state_tx.clone());
+    }
+
     let coord_cfg = cfg.clone();
+    let coord_ctrl_tx = ctrl_tx.clone();
+    let coord_latest = Arc::clone(&latest_release);
+    let coord_restart = Arc::clone(&restart_after_exit);
     let coord_handle = thread::Builder::new()
         .name("voxtype-coordinator".into())
         .spawn(move || {
-            run_coordinator_loop(coord_cfg, ctrl_rx, state_tx, release_waiter);
+            run_coordinator_loop(
+                coord_cfg,
+                ctrl_rx,
+                coord_ctrl_tx,
+                state_tx,
+                release_waiter,
+                coord_latest,
+                coord_restart,
+            );
         })
         .context("failed to spawn coordinator thread")?;
 
     let ui_res = ui_overlay::run_ui_loop(state_rx, ctrl_tx.clone(), cfg);
     let _ = ctrl_tx.send(ControlEvent::Quit);
     let _ = coord_handle.join();
+    if restart_after_exit.load(Ordering::SeqCst) {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new("/usr/bin/voxtype").exec();
+        log::error!("Failed to exec /usr/bin/voxtype after update: {err}");
+    }
     ui_res
 }

@@ -247,6 +247,21 @@ fn spawn_state_bridge(
     std::thread::spawn(move || {
         let mut osd = OsdNotifier::new();
         while let Ok(state) = state_rx.recv() {
+            if matches!(state, AppState::Shutdown) {
+                if let Some(handle) = &tray_handle {
+                    handle.shutdown();
+                }
+                break;
+            }
+            if let AppState::UpdateAvailable { version } = state {
+                if let Some(handle) = &tray_handle {
+                    handle.update(move |t| {
+                        t.available_update_version = Some(version.clone());
+                    });
+                }
+                continue;
+            }
+
             if let Some(handle) = &tray_handle {
                 let state_clone = state.clone();
                 handle.update(move |t| {
@@ -300,9 +315,11 @@ pub fn run_ui_loop(
     match event_loop_res {
         Ok(event_loop) => {
             let proxy = event_loop.create_proxy();
-            let _bridge = spawn_state_bridge(state_rx, tray_handle, Some(proxy));
+            let bridge = spawn_state_bridge(state_rx, tray_handle, Some(proxy));
             let mut app = PillApp::new(ctrl_tx)?;
-            event_loop.run_app(&mut app)?;
+            let res = event_loop.run_app(&mut app);
+            let _ = bridge.join();
+            res?;
             Ok(())
         }
         Err(err) => {
@@ -408,7 +425,7 @@ mod tests {
         };
         let t = tray::VoxtypeTray::new(tx, &cfg);
         let menu = ksni::Tray::menu(&t);
-        assert_eq!(menu.len(), 10);
+        assert_eq!(menu.len(), 11);
     }
 
     #[test]

@@ -1,0 +1,40 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    if command -v modprobe >/dev/null 2>&1; then
+      modprobe uinput 2>/dev/null || true
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm control --reload-rules 2>/dev/null || true
+      udevadm trigger --name-match=uinput 2>/dev/null || true
+    fi
+
+    TARGET_USER="${SUDO_USER:-}"
+    if { [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; } && [ -n "${PKEXEC_UID:-}" ]; then
+      TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+    fi
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+      TARGET_USER="$(logname 2>/dev/null || true)"
+    fi
+
+    if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ] && id "$TARGET_USER" >/dev/null 2>&1; then
+      if ! id -nG "$TARGET_USER" | tr ' ' '\n' | grep -qx "input"; then
+        if usermod -aG input "$TARGET_USER"; then
+          echo "VoxType: Added '$TARGET_USER' to the 'input' group for uinput key injection."
+          echo "VoxType: Please log out and log back in (or reboot) for group changes to take effect."
+        fi
+      fi
+    fi
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+    fi
+    ;;
+esac
+
+exit 0

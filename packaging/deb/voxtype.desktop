@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VoxType
+Comment=Lightweight CPU-only Vietnamese & English voice typing
+Exec=/usr/bin/voxtype
+Icon=voxtype
+Terminal=false
+Categories=Utility;Audio;
+StartupNotify=false

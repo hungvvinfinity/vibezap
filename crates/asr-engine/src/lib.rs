@@ -18,11 +18,52 @@ use crate::vad::{trim_silence, VadConfig};
 
 static SHARED_ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
+fn resolve_ort_dylib_path() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("libonnxruntime.so");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let system_candidate = PathBuf::from("/usr/lib/voxtype/libonnxruntime.so");
+    if system_candidate.is_file() {
+        return Some(system_candidate);
+    }
+    let dev_candidate = PathBuf::from("target/ort/libonnxruntime.so");
+    if dev_candidate.is_file() {
+        return Some(dev_candidate);
+    }
+    let workspace_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ort/libonnxruntime.so");
+    if workspace_candidate.is_file() {
+        return Some(workspace_candidate);
+    }
+    None
+}
+
 fn shared_ort_env() -> Result<Environment> {
     if let Some(env) = SHARED_ORT_ENV.get() {
         return Ok(env.clone());
     }
-    let env = ort::init()
+    let builder = if let Some(dylib_path) = resolve_ort_dylib_path() {
+        ort::init_from(&dylib_path).with_context(|| {
+            format!(
+                "failed to load ONNX Runtime shared library from {}",
+                dylib_path.display()
+            )
+        })?
+    } else {
+        ort::init()
+    };
+    let env = builder
         .with_name("voxtype-asr")
         .build()
         .context("failed to initialize ONNX Runtime environment")?;
