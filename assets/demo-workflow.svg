@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="100%" stop-color="#0D1426"/>
+    </linearGradient>
+    <linearGradient id="pipeLine" x1="50" y1="0" x2="1150" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="38%" stop-color="#818CF8"/>
+      <stop offset="70%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="0.5" cy="0.2" r="0.6">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="460" rx="20" fill="url(#bgGrad)"/>
+  <rect width="1200" height="460" rx="20" fill="url(#topGlow)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="458.5" rx="19.25" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="50" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" letter-spacing="1.4" fill="#38BDF8">ARCHITECTURE &amp; INFERENCE PIPELINE</text>
+  <text x="50" y="76" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="800" fill="#F8FAFC">Local Rust + INT8 ONNX Voice-to-Prompt Engine</text>
+  <text x="50" y="100" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" fill="#94A3B8">End-to-end offline execution in pure Rust &amp; CPU ONNX Runtime — zero Python, zero CUDA, zero cloud round-trips</text>
+
+  <!-- Connecting Pipeline Arrows -->
+  <path d="M304 248H328M322 242L329 248L322 254" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M588 248H612M606 242L613 248L606 254" stroke="#818CF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M872 248H896M890 242L897 248L890 254" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- STAGE 1: cpal 16kHz -->
+  <g transform="translate(50, 124)">
+    <rect width="250" height="252" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <rect x="0" y="0" width="250" height="4" rx="2" fill="#38BDF8"/>
+    <!-- Icon -->
+    <rect x="20" y="22" width="42" height="42" rx="11" fill="#0C4A6E" fill-opacity="0.55" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <path d="M31 43V43M35 37V49M39 33V53M43 38V48M47 35V51M51 41V45" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round"/>
+    <!-- Crate Pill -->
+    <rect x="132" y="30" width="98" height="24" rx="12" fill="#1E293B"/>
+    <text x="181" y="46" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#7DD3FC">audio-input</text>
+
+    <text x="20" y="94" font-family="Inter, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">1. cpal 16 kHz</text>
+    <text x="20" y="114" font-family="Inter, sans-serif" font-size="12.5" fill="#94A3B8">Low-latency mono capture</text>
+    <line x1="20" y1="130" x2="230" y2="130" stroke="#1E293B" stroke-width="1"/>
+
+    <text x="20" y="156" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Native mic stream capture</text>
+    <text x="20" y="180" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Linear resampler → 16 kHz</text>
+    <text x="20" y="204" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Lock-free AtomicU32 RMS</text>
+    <text x="20" y="228" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Synthesized audio cues</text>
+  </g>
+
+  <!-- STAGE 2: Kaldi fbank + VAD -->
+  <g transform="translate(334, 124)">
+    <rect width="250" height="252" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <rect x="0" y="0" width="250" height="4" rx="2" fill="#818CF8"/>
+    <!-- Icon -->
+    <rect x="20" y="22" width="42" height="42" rx="11" fill="#312E81" fill-opacity="0.55" stroke="#818CF8" stroke-opacity="0.5"/>
+    <rect x="30" y="42" width="4" height="12" rx="1.5" fill="#818CF8"/>
+    <rect x="37" y="34" width="4" height="20" rx="1.5" fill="#A5B4FC"/>
+    <rect x="44" y="38" width="4" height="16" rx="1.5" fill="#818CF8"/>
+    <rect x="51" y="31" width="4" height="23" rx="1.5" fill="#C7D2FE"/>
+    <!-- Crate Pill -->
+    <rect x="136" y="30" width="94" height="24" rx="12" fill="#1E293B"/>
+    <text x="183" y="46" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#A5B4FC">asr-engine</text>
+
+    <text x="20" y="94" font-family="Inter, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">2. Kaldi fbank + VAD</text>
+    <text x="20" y="114" font-family="Inter, sans-serif" font-size="12.5" fill="#94A3B8">Pure-Rust DSP extraction</text>
+    <line x1="20" y1="130" x2="230" y2="130" stroke="#1E293B" stroke-width="1"/>
+
+    <text x="20" y="156" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• 80-bin Kaldi Mel fbank</text>
+    <text x="20" y="180" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Energy-based silence VAD</text>
+    <text x="20" y="204" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• 25s smart audio chunking</text>
+    <text x="20" y="228" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Zero Python / librosa deps</text>
+  </g>
+
+  <!-- STAGE 3: INT8 Zipformer ONNX on CPU -->
+  <g transform="translate(618, 124)">
+    <rect width="250" height="252" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <rect x="0" y="0" width="250" height="4" rx="2" fill="#A855F7"/>
+    <!-- Icon -->
+    <rect x="20" y="22" width="42" height="42" rx="11" fill="#4C1D95" fill-opacity="0.55" stroke="#A855F7" stroke-opacity="0.5"/>
+    <rect x="31" y="33" width="20" height="20" rx="4" stroke="#D8B4FE" stroke-width="2"/>
+    <path d="M42 36L38 43H42L39 49" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Crate Pill -->
+    <rect x="136" y="30" width="94" height="24" rx="12" fill="#1E293B"/>
+    <text x="183" y="46" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#D8B4FE">ort • INT8</text>
+
+    <text x="20" y="94" font-family="Inter, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">3. Zipformer ONNX</text>
+    <text x="20" y="114" font-family="Inter, sans-serif" font-size="12.5" fill="#94A3B8">CPU-only RNN-T decoding</text>
+    <line x1="20" y1="130" x2="230" y2="130" stroke="#1E293B" stroke-width="1"/>
+
+    <text x="20" y="156" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• ~14.7× real-time (0% GPU)</text>
+    <text x="20" y="180" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• VI: viet-asr (~78 MB INT8)</text>
+    <text x="20" y="204" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• EN: sherpa-onnx small</text>
+    <text x="20" y="228" font-family="Inter, sans-serif" font-size="12.5" fill="#CBD5E1">• Full diacritics &amp; casing</text>
+  </g>
+
+  <!-- STAGE 4: Smart Paste + Clipboard Restore -->
+  <g transform="translate(902, 124)">
+    <rect width="248" height="252" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <rect x="0" y="0" width="248" height="4" rx="2" fill="#10B981"/>
+    <!-- Icon -->
+    <rect x="20" y="22" width="42" height="42" rx="11" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.5"/>
+    <rect x="33" y="34" width="16" height="19" rx="3" stroke="#6EE7B7" stroke-width="2"/>
+    <path d="M37 33H45" stroke="#6EE7B7" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M37 44L40 47L46 40" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Crate Pill -->
+    <rect x="120" y="30" width="108" height="24" rx="12" fill="#1E293B"/>
+    <text x="174" y="46" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#6EE7B7">hotkey-inject</text>
+
+    <text x="20" y="94" font-family="Inter, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">4. Smart Paste</text>
+    <text x="20" y="114" font-family="Inter, sans-serif" font-size="12.5" fill="#94A3B8">uinput + clipboard restore</text>
+    <line x1="20" y1="130" x2="228" y2="130" stroke="#1E293B" stroke-width="1"/>
+
+    <!-- Branch Box 1: Terminal / IDE -->
+    <rect x="20" y="142" width="208" height="32" rx="8" fill="#111C2F" stroke="#1E293B"/>
+    <text x="30" y="162" font-family="Inter, sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">Terminal / IDE</text>
+    <text x="218" y="162" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" font-weight="700" fill="#38BDF8">Ctrl+Shift+V</text>
+
+    <!-- Branch Box 2: GUI / Browser -->
+    <rect x="20" y="180" width="208" height="32" rx="8" fill="#111C2F" stroke="#1E293B"/>
+    <text x="30" y="200" font-family="Inter, sans-serif" font-size="11.5" font-weight="600" fill="#E2E8F0">GUI / Browser</text>
+    <text x="218" y="200" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" font-weight="700" fill="#34D399">Ctrl+V</text>
+
+    <text x="20" y="234" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="#6EE7B7">✓ Restores previous clipboard</text>
+  </g>
+
+  <!-- Bottom Benchmark Summary Bar -->
+  <g transform="translate(50, 396)">
+    <rect width="1100" height="44" rx="12" fill="#0B1222" stroke="url(#pipeLine)" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="24" cy="22" r="4.5" fill="#10B981"/>
+    <text x="38" y="26.5" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12" fill="#E2E8F0">Verified Benchmark: 6.62s EN audio → 0.448s CPU inference (RTF 0.068)  |  59.0s VI audio → 1.395s (RTF 0.024)</text>
+    <text x="1080" y="26.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#38BDF8">WAYLAND &amp; X11</text>
+  </g>
+</svg>

@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_types::{AppConfig, AppState, ControlEvent};
+use core_types::{AppConfig, AppState, ControlEvent, Language};
 use crossbeam_channel::{Receiver, Sender};
 use osd::OsdNotifier;
 use pill::{
@@ -65,12 +65,13 @@ impl PillApp {
         }
 
         let mut attrs = Window::default_attributes()
-            .with_title("Voxtype")
+            .with_title("VibeZap")
             .with_inner_size(LogicalSize::new(PILL_WIDTH as f64, PILL_HEIGHT as f64))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
             .with_visible(false)
+            .with_active(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
 
         #[cfg(target_os = "linux")]
@@ -122,7 +123,14 @@ impl PillApp {
     }
 
     fn apply_state(&mut self, next: AppState) {
-        let show = should_show_pill(&next);
+        let was_visible = should_show_pill(&self.visual.state);
+        let entering_recording = matches!(next, AppState::Recording { .. })
+            && !matches!(self.visual.state, AppState::Recording { .. });
+        if (!was_visible && should_show_pill(&next)) || entering_recording {
+            self.last_frame = Instant::now();
+        }
+
+        let show = should_show_pill(&next) && !self.pill_failed;
         self.osd.notify_state(&next, self.pill_failed);
         self.visual.set_state(next);
 
@@ -134,23 +142,25 @@ impl PillApp {
         }
     }
 
+    fn mark_pill_failed(&mut self, stage: &str, err: impl std::fmt::Display) {
+        log::warn!("softbuffer {stage} failed, falling back to D-Bus OSD: {err}");
+        self.pill_failed = true;
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        self.osd.notify_state(&self.visual.state, true);
+    }
+
     fn draw(&mut self) {
+        if self.pill_failed || !should_show_pill(&self.visual.state) {
+            return;
+        }
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let Some(surface) = self.sb_surface.as_mut() else {
-            return;
-        };
-        if !should_show_pill(&self.visual.state) {
+        if self.sb_surface.is_none() {
             return;
         }
-
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
-        self.visual.advance(dt);
-
-        render_pill(&mut self.pixmap, &self.visual);
 
         let phys = window.inner_size();
         let target_w = phys.width.max(1);
@@ -159,35 +169,50 @@ impl PillApp {
             return;
         };
 
-        if let Err(err) = surface.resize(nw, nh) {
-            log::debug!("softbuffer resize failed: {err}");
-            return;
-        }
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            return;
-        };
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.visual.advance(dt);
 
-        if target_w == PILL_WIDTH && target_h == PILL_HEIGHT {
-            pixmap_to_argb_u32(&self.pixmap, &mut buffer);
-        } else {
-            // Nearest-neighbor scale from logical 220x44 pixmap to physical surface size
-            let src = self.pixmap.pixels();
-            for y in 0..target_h {
-                let sy = ((y as u64 * PILL_HEIGHT as u64) / target_h as u64) as usize;
-                for x in 0..target_w {
-                    let sx = ((x as u64 * PILL_WIDTH as u64) / target_w as u64) as usize;
-                    let p = src[sy * PILL_WIDTH as usize + sx];
-                    let argb = ((p.alpha() as u32) << 24)
-                        | ((p.red() as u32) << 16)
-                        | ((p.green() as u32) << 8)
-                        | (p.blue() as u32);
-                    buffer[(y * target_w + x) as usize] = argb;
+        render_pill(&mut self.pixmap, &self.visual);
+
+        let present_res: Result<(), (&'static str, String)> = (|| {
+            let surface = self.sb_surface.as_mut().expect("checked is_some above");
+            if let Err(err) = surface.resize(nw, nh) {
+                return Err(("resize", err.to_string()));
+            }
+            let mut buffer = match surface.buffer_mut() {
+                Ok(buf) => buf,
+                Err(err) => return Err(("buffer_mut", err.to_string())),
+            };
+
+            if target_w == PILL_WIDTH && target_h == PILL_HEIGHT {
+                pixmap_to_argb_u32(&self.pixmap, &mut buffer);
+            } else {
+                // Nearest-neighbor scale from logical 220x44 pixmap to physical surface size
+                let src = self.pixmap.pixels();
+                for y in 0..target_h {
+                    let sy = ((y as u64 * PILL_HEIGHT as u64) / target_h as u64) as usize;
+                    for x in 0..target_w {
+                        let sx = ((x as u64 * PILL_WIDTH as u64) / target_w as u64) as usize;
+                        let p = src[sy * PILL_WIDTH as usize + sx];
+                        let argb = ((p.alpha() as u32) << 24)
+                            | ((p.red() as u32) << 16)
+                            | ((p.green() as u32) << 8)
+                            | (p.blue() as u32);
+                        buffer[(y * target_w + x) as usize] = argb;
+                    }
                 }
             }
-        }
 
-        if let Err(err) = buffer.present() {
-            log::debug!("softbuffer present failed: {err}");
+            if let Err(err) = buffer.present() {
+                return Err(("present", err.to_string()));
+            }
+            Ok(())
+        })();
+
+        if let Err((stage, err)) = present_res {
+            self.mark_pill_failed(stage, err);
         }
     }
 }
@@ -239,13 +264,89 @@ impl ApplicationHandler<UiEvent> for PillApp {
     }
 }
 
-fn spawn_state_bridge(
-    state_rx: Receiver<AppState>,
-    tray_handle: Option<ksni::blocking::Handle<tray::VoxtypeTray>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayStateKey {
+    Idle,
+    SyncLanguage(Language),
+    Downloading { model: String, pct: u32 },
+    Recording { lang: Language },
+    Transcribing { lang: Language },
+    Done,
+    Error(String),
+}
+
+impl TrayStateKey {
+    fn from_state(state: &AppState) -> Option<Self> {
+        match state {
+            AppState::Idle => Some(Self::Idle),
+            AppState::SyncLanguage(lang) => Some(Self::SyncLanguage(*lang)),
+            AppState::Downloading { model, progress } => {
+                let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                Some(Self::Downloading {
+                    model: model.clone(),
+                    pct,
+                })
+            }
+            AppState::Recording { lang, .. } => Some(Self::Recording { lang: *lang }),
+            AppState::Transcribing { lang } => Some(Self::Transcribing { lang: *lang }),
+            AppState::Done { .. } => Some(Self::Done),
+            AppState::Error(msg) => Some(Self::Error(msg.clone())),
+            AppState::UpdateAvailable { .. } | AppState::Shutdown => None,
+        }
+    }
+}
+
+trait TraySink: Send + 'static {
+    fn update(&self, f: impl FnOnce(&mut tray::VibeZapTray) + Send + 'static);
+    fn shutdown(&self);
+}
+
+impl TraySink for ksni::blocking::Handle<tray::VibeZapTray> {
+    fn update(&self, f: impl FnOnce(&mut tray::VibeZapTray) + Send + 'static) {
+        ksni::blocking::Handle::update(self, f);
+    }
+
+    fn shutdown(&self) {
+        ksni::blocking::Handle::shutdown(self);
+    }
+}
+
+trait UiSink: Send + 'static {
+    fn send_state(&mut self, state: AppState) -> bool;
+    fn send_shutdown(&mut self) {}
+}
+
+struct EventLoopOrOsdSink {
     proxy: Option<EventLoopProxy<UiEvent>>,
+    osd: OsdNotifier,
+}
+
+impl UiSink for EventLoopOrOsdSink {
+    fn send_state(&mut self, state: AppState) -> bool {
+        if let Some(proxy) = &self.proxy {
+            proxy.send_event(UiEvent::StateChanged(state)).is_ok()
+        } else {
+            self.osd.notify_state(&state, true);
+            true
+        }
+    }
+
+    fn send_shutdown(&mut self) {
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(UiEvent::Shutdown);
+        }
+    }
+}
+
+fn spawn_state_bridge_with<T: TraySink, U: UiSink>(
+    state_rx: Receiver<AppState>,
+    tray_handle: Option<T>,
+    mut ui_sink: U,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut osd = OsdNotifier::new();
+        let mut last_tray_key: Option<TrayStateKey> = None;
+        let mut last_update_version: Option<String> = None;
+
         while let Ok(state) = state_rx.recv() {
             if matches!(state, AppState::Shutdown) {
                 if let Some(handle) = &tray_handle {
@@ -254,42 +355,55 @@ fn spawn_state_bridge(
                 break;
             }
             if let AppState::UpdateAvailable { version } = state {
-                if let Some(handle) = &tray_handle {
-                    handle.update(move |t| {
-                        t.available_update_version = Some(version.clone());
-                    });
+                if last_update_version.as_ref() != Some(&version) {
+                    last_update_version = Some(version.clone());
+                    if let Some(handle) = &tray_handle {
+                        handle.update(move |t| {
+                            t.available_update_version = Some(version);
+                        });
+                    }
                 }
                 continue;
             }
 
             if let Some(handle) = &tray_handle {
-                let state_clone = state.clone();
-                handle.update(move |t| {
-                    match &state_clone {
-                        AppState::Recording { lang, .. }
-                        | AppState::Transcribing { lang }
-                        | AppState::SyncLanguage(lang) => {
-                            t.language = *lang;
+                let next_key = TrayStateKey::from_state(&state);
+                if next_key.is_some() && next_key != last_tray_key {
+                    last_tray_key = next_key;
+                    let state_clone = state.clone();
+                    handle.update(move |t| {
+                        match &state_clone {
+                            AppState::Recording { lang, .. }
+                            | AppState::Transcribing { lang }
+                            | AppState::SyncLanguage(lang) => {
+                                t.language = *lang;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    t.state = state_clone;
-                });
-            }
-
-            if let Some(proxy) = &proxy {
-                if proxy.send_event(UiEvent::StateChanged(state)).is_err() {
-                    break;
+                        t.state = state_clone;
+                    });
                 }
-            } else {
-                osd.notify_state(&state, true);
+            }
+
+            if !ui_sink.send_state(state) {
+                break;
             }
         }
 
-        if let Some(proxy) = &proxy {
-            let _ = proxy.send_event(UiEvent::Shutdown);
-        }
+        ui_sink.send_shutdown();
     })
+}
+
+fn spawn_state_bridge(
+    state_rx: Receiver<AppState>,
+    tray_handle: Option<ksni::blocking::Handle<tray::VibeZapTray>>,
+    proxy: Option<EventLoopProxy<UiEvent>>,
+) -> std::thread::JoinHandle<()> {
+    let ui_sink = EventLoopOrOsdSink {
+        proxy,
+        osd: OsdNotifier::new(),
+    };
+    spawn_state_bridge_with(state_rx, tray_handle, ui_sink)
 }
 
 /// Runs the UI overlay loop:
@@ -423,7 +537,7 @@ mod tests {
             audio_cue: false,
             ..AppConfig::default()
         };
-        let t = tray::VoxtypeTray::new(tx, &cfg);
+        let t = tray::VibeZapTray::new(tx, &cfg);
         let menu = ksni::Tray::menu(&t);
         assert_eq!(menu.len(), 11);
     }
@@ -447,8 +561,167 @@ mod tests {
             rms: 0.3,
         })
         .unwrap();
-        assert_eq!(summary, "Voxtype — Recording");
+        assert_eq!(summary, "VibeZap — Recording");
         assert!(body.contains("Vietnamese"));
         assert!(body.contains("[VI]"));
+    }
+
+    #[test]
+    fn spawn_state_bridge_deduplicates_30hz_recording_ticks_for_tray() {
+        use std::sync::{Arc, Mutex};
+
+        struct MockTrayState {
+            tray: tray::VibeZapTray,
+            update_count: usize,
+            shutdown_count: usize,
+        }
+
+        #[derive(Clone)]
+        struct MockTraySink(Arc<Mutex<MockTrayState>>);
+
+        impl TraySink for MockTraySink {
+            fn update(&self, f: impl FnOnce(&mut tray::VibeZapTray) + Send + 'static) {
+                let mut guard = self.0.lock().unwrap();
+                guard.update_count += 1;
+                f(&mut guard.tray);
+            }
+
+            fn shutdown(&self) {
+                let mut guard = self.0.lock().unwrap();
+                guard.shutdown_count += 1;
+            }
+        }
+
+        struct MockUiSink {
+            states: Arc<Mutex<Vec<AppState>>>,
+            shutdowns: Arc<Mutex<usize>>,
+        }
+
+        impl UiSink for MockUiSink {
+            fn send_state(&mut self, state: AppState) -> bool {
+                self.states.lock().unwrap().push(state);
+                true
+            }
+
+            fn send_shutdown(&mut self) {
+                *self.shutdowns.lock().unwrap() += 1;
+            }
+        }
+
+        let (ctrl_tx, _ctrl_rx) = crossbeam_channel::unbounded();
+        let tray_state = Arc::new(Mutex::new(MockTrayState {
+            tray: tray::VibeZapTray::new(ctrl_tx, &AppConfig::default()),
+            update_count: 0,
+            shutdown_count: 0,
+        }));
+        let ui_states = Arc::new(Mutex::new(Vec::new()));
+        let ui_shutdowns = Arc::new(Mutex::new(0));
+
+        let (state_tx, state_rx) = crossbeam_channel::unbounded();
+        let bridge = spawn_state_bridge_with(
+            state_rx,
+            Some(MockTraySink(tray_state.clone())),
+            MockUiSink {
+                states: ui_states.clone(),
+                shutdowns: ui_shutdowns.clone(),
+            },
+        );
+
+        // 1. Initial Idle -> 1 update
+        state_tx.send(AppState::Idle).unwrap();
+        // Duplicate Idle -> 0 updates
+        state_tx.send(AppState::Idle).unwrap();
+
+        // 2. 60 Recording ticks (2s @ 30Hz) with varying rms -> only 1 tray update!
+        for i in 0..60 {
+            let rms = ((i % 10) as f32) * 0.1;
+            state_tx
+                .send(AppState::Recording {
+                    lang: Language::Vi,
+                    rms,
+                })
+                .unwrap();
+        }
+
+        // 3. Language change while Recording -> 1 update
+        state_tx
+            .send(AppState::Recording {
+                lang: Language::En,
+                rms: 0.25,
+            })
+            .unwrap();
+
+        // 4. Transcribing -> 1 update
+        state_tx
+            .send(AppState::Transcribing { lang: Language::En })
+            .unwrap();
+
+        // 5. Done -> 1 update
+        state_tx
+            .send(AppState::Done {
+                text_preview: "hello world".into(),
+            })
+            .unwrap();
+
+        // 6. Downloading: 42.1% -> 1 update, 42.3% (same 42%) -> 0 updates, 43.0% -> 1 update
+        state_tx
+            .send(AppState::Downloading {
+                model: "zipformer".into(),
+                progress: 0.421,
+            })
+            .unwrap();
+        state_tx
+            .send(AppState::Downloading {
+                model: "zipformer".into(),
+                progress: 0.423,
+            })
+            .unwrap();
+        state_tx
+            .send(AppState::Downloading {
+                model: "zipformer".into(),
+                progress: 0.430,
+            })
+            .unwrap();
+
+        // 7. UpdateAvailable: first -> 1 update, duplicate -> 0 updates
+        state_tx
+            .send(AppState::UpdateAvailable {
+                version: "0.2.0".into(),
+            })
+            .unwrap();
+        state_tx
+            .send(AppState::UpdateAvailable {
+                version: "0.2.0".into(),
+            })
+            .unwrap();
+
+        // 8. SyncLanguage -> 1 update, duplicate -> 0 updates
+        state_tx.send(AppState::SyncLanguage(Language::Vi)).unwrap();
+        state_tx.send(AppState::SyncLanguage(Language::Vi)).unwrap();
+
+        // 9. Error -> 1 update, Idle -> 1 update
+        state_tx.send(AppState::Error("oops".into())).unwrap();
+        state_tx.send(AppState::Idle).unwrap();
+
+        // 10. Shutdown
+        state_tx.send(AppState::Shutdown).unwrap();
+        bridge.join().unwrap();
+
+        let guard = tray_state.lock().unwrap();
+        // Expected updates:
+        // Idle (1) + Recording Vi (1) + Recording En (1) + Transcribing En (1) + Done (1)
+        // + Downloading 42% (1) + Downloading 43% (1) + UpdateAvailable 0.2.0 (1)
+        // + SyncLanguage Vi (1) + Error (1) + Idle (1) = 11 total updates!
+        assert_eq!(guard.update_count, 11);
+        assert_eq!(guard.shutdown_count, 1);
+        assert_eq!(guard.tray.language, Language::Vi);
+        assert_eq!(guard.tray.available_update_version.as_deref(), Some("0.2.0"));
+        assert_eq!(guard.tray.state, AppState::Idle);
+
+        // UI sink still received all 60 Recording ticks + other non-Update/non-Shutdown states:
+        // 2 Idle + 60 Recording Vi + 1 Recording En + 1 Transcribing + 1 Done + 3 Downloading
+        // + 2 SyncLanguage + 1 Error + 1 Idle = 72
+        assert_eq!(ui_states.lock().unwrap().len(), 72);
+        assert_eq!(*ui_shutdowns.lock().unwrap(), 1);
     }
 }

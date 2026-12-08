@@ -10,6 +10,6 @@ anyhow = "1.0"
 hound = "3.5"
 log = "0.4"
 ndarray = "0.17"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-22"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
 rustfft = "6.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip"] }

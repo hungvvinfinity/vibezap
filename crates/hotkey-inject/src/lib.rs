@@ -2,11 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use core_types::{ControlEvent, HotkeyMode};
 use crossbeam_channel::Sender;
 use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
-use evdev::{AttributeSet, EventType, InputEvent, Key};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use evdev::{AttributeSet, AttributeSetRef, BusType, EventType, InputEvent, Key, Synchronization};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -121,7 +122,7 @@ fn parse_key_name(name: &str) -> Result<Key> {
     Ok(key)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ModifierState {
     left_ctrl: bool,
     right_ctrl: bool,
@@ -179,6 +180,49 @@ impl ModifierState {
             && (binding.shift || !self.shift())
             && (binding.super_key || !self.super_key())
     }
+
+    fn missing_required(&self, binding: &HotkeyBinding) -> bool {
+        (binding.ctrl && !self.ctrl())
+            || (binding.alt && !self.alt())
+            || (binding.shift && !self.shift())
+            || (binding.super_key && !self.super_key())
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.left_ctrl |= other.left_ctrl;
+        self.right_ctrl |= other.right_ctrl;
+        self.left_alt |= other.left_alt;
+        self.right_alt |= other.right_alt;
+        self.left_shift |= other.left_shift;
+        self.right_shift |= other.right_shift;
+        self.left_super |= other.left_super;
+        self.right_super |= other.right_super;
+    }
+
+    fn from_key_set(keys: &AttributeSet<Key>) -> Self {
+        Self {
+            left_ctrl: keys.contains(Key::KEY_LEFTCTRL),
+            right_ctrl: keys.contains(Key::KEY_RIGHTCTRL),
+            left_alt: keys.contains(Key::KEY_LEFTALT),
+            right_alt: keys.contains(Key::KEY_RIGHTALT),
+            left_shift: keys.contains(Key::KEY_LEFTSHIFT),
+            right_shift: keys.contains(Key::KEY_RIGHTSHIFT),
+            left_super: keys.contains(Key::KEY_LEFTMETA),
+            right_super: keys.contains(Key::KEY_RIGHTMETA),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DeviceKeyState {
+    modifiers: ModifierState,
+    main_trigger: bool,
+}
+
+impl DeviceKeyState {
+    fn any(&self) -> bool {
+        self.main_trigger || self.modifiers.any()
+    }
 }
 
 /// Snapshot of currently held hotkey trigger/modifier keys.
@@ -216,6 +260,7 @@ pub struct HotkeyMatcher {
     main_active: bool,
     main_trigger_pressed: bool,
     pending_deadline: Option<Instant>,
+    devices: HashMap<usize, DeviceKeyState>,
 }
 
 impl HotkeyMatcher {
@@ -243,12 +288,14 @@ impl HotkeyMatcher {
             main_active: false,
             main_trigger_pressed: false,
             pending_deadline: None,
+            devices: HashMap::new(),
         }
     }
 
-    /// Update the active hotkey mode, cancelling any pending hold activation.
+    /// Update the active hotkey mode, cancelling any pending hold activation and active state.
     pub fn set_hotkey_mode(&mut self, mode: HotkeyMode) {
         self.hotkey_mode = mode;
+        self.main_active = false;
         if mode != HotkeyMode::HoldToTalk {
             self.pending_deadline = None;
         }
@@ -270,10 +317,12 @@ impl HotkeyMatcher {
     /// Check whether a pending hold-to-activate timer has reached its deadline at `now`.
     pub fn poll_activation(&mut self, now: Instant) -> Option<ControlEvent> {
         if let Some(deadline) = self.pending_deadline {
-            if now >= deadline && !self.main_active {
+            if now >= deadline {
                 self.pending_deadline = None;
-                self.main_active = true;
-                return Some(ControlEvent::HotkeyPressed);
+                if !self.main_active {
+                    self.main_active = true;
+                    return Some(ControlEvent::HotkeyPressed);
+                }
             }
         }
         None
@@ -295,6 +344,60 @@ impl HotkeyMatcher {
         }
     }
 
+    fn recompute_aggregate_keys(&mut self) {
+        let mut agg_mods = ModifierState::default();
+        let mut agg_trigger = false;
+        for dev in self.devices.values() {
+            agg_mods.merge_from(&dev.modifiers);
+            agg_trigger |= dev.main_trigger;
+        }
+        self.modifiers = agg_mods;
+        self.main_trigger_pressed = agg_trigger;
+    }
+
+    /// Clear all held keys associated with `device_id` (e.g. when a keyboard disconnects).
+    pub fn clear_device(&mut self, device_id: usize) -> Option<ControlEvent> {
+        if self.devices.remove(&device_id).is_none() {
+            return None;
+        }
+        self.recompute_aggregate_keys();
+        self.invalidate_if_unheld()
+    }
+
+    /// Resynchronize held keys for `device_id` from an authoritative kernel `get_key_state()` snapshot.
+    pub fn resync_device_keys(
+        &mut self,
+        device_id: usize,
+        pressed_keys: &AttributeSet<Key>,
+    ) -> Option<ControlEvent> {
+        let state = DeviceKeyState {
+            modifiers: ModifierState::from_key_set(pressed_keys),
+            main_trigger: pressed_keys.contains(self.main_hotkey.key),
+        };
+        if state.any() {
+            self.devices.insert(device_id, state);
+        } else {
+            self.devices.remove(&device_id);
+        }
+        self.recompute_aggregate_keys();
+        self.invalidate_if_unheld()
+    }
+
+    fn invalidate_if_unheld(&mut self) -> Option<ControlEvent> {
+        let missing_trigger_or_required =
+            !self.main_trigger_pressed || self.modifiers.missing_required(&self.main_hotkey);
+        if self.pending_deadline.is_some()
+            && (!self.main_trigger_pressed || !self.modifiers.matches(&self.main_hotkey))
+        {
+            self.pending_deadline = None;
+        }
+        if self.main_active && missing_trigger_or_required {
+            self.main_active = false;
+            return Some(ControlEvent::HotkeyReleased);
+        }
+        None
+    }
+
     /// Process a single key event (`value`: 1 = press, 0 = release, 2 = repeat).
     pub fn handle_key(&mut self, key: Key, value: i32) -> Option<ControlEvent> {
         self.handle_key_at(key, value, Instant::now())
@@ -307,23 +410,44 @@ impl HotkeyMatcher {
         value: i32,
         now: Instant,
     ) -> Option<ControlEvent> {
-        // Ignore autorepeat events
-        if value == 2 {
+        self.handle_device_key_at(0, key, value, now)
+    }
+
+    /// Process a single key event from a specific `device_id` at explicit timestamp `now`.
+    pub fn handle_device_key_at(
+        &mut self,
+        device_id: usize,
+        key: Key,
+        value: i32,
+        now: Instant,
+    ) -> Option<ControlEvent> {
+        // Ignore autorepeat and unknown event values
+        if value != 0 && value != 1 {
             return None;
         }
         let pressed = value == 1;
-        let is_modifier = self.modifiers.update(key, pressed);
+        let mut dev_state = self.devices.get(&device_id).copied().unwrap_or_default();
+        let is_modifier = dev_state.modifiers.update(key, pressed);
         if key == self.main_hotkey.key {
-            self.main_trigger_pressed = pressed;
+            dev_state.main_trigger = pressed;
         }
+        if dev_state.any() {
+            self.devices.insert(device_id, dev_state);
+        } else {
+            self.devices.remove(&device_id);
+        }
+        self.recompute_aggregate_keys();
 
         if !pressed {
-            let trigger_released = key == self.main_hotkey.key;
-            let modifier_released = is_modifier && !self.modifiers.matches(&self.main_hotkey);
+            let trigger_released = key == self.main_hotkey.key && !self.main_trigger_pressed;
+            let modifier_released =
+                is_modifier && self.modifiers.missing_required(&self.main_hotkey);
             if self.pending_deadline.is_some() && (trigger_released || modifier_released) {
                 // Released before the hold activation threshold: cancel timer, emit nothing.
                 self.pending_deadline = None;
-                return None;
+                if !self.main_active {
+                    return None;
+                }
             }
             // Release main hotkey if trigger key or any required modifier is released
             if self.main_active && (trigger_released || modifier_released) {
@@ -340,7 +464,8 @@ impl HotkeyMatcher {
                     self.main_active = true;
                     return Some(ControlEvent::HotkeyPressed);
                 }
-                if !self.main_active && self.pending_deadline.is_none() {
+                self.main_active = false;
+                if self.pending_deadline.is_none() {
                     self.pending_deadline = Some(now + delay);
                 }
                 return None;
@@ -354,6 +479,8 @@ impl HotkeyMatcher {
                 if key == self.lang_hotkey.key && self.modifiers.matches(&self.lang_hotkey) {
                     return Some(ControlEvent::ToggleLanguage);
                 } else if key == Key::KEY_ESC && !self.modifiers.ctrl() && !self.modifiers.alt() {
+                    self.pending_deadline = None;
+                    self.main_active = false;
                     return Some(ControlEvent::CancelRecording);
                 }
             }
@@ -426,36 +553,122 @@ impl HotkeyReleaseWaiter {
     }
 }
 
-enum LockedSendStatus {
-    Done,
-    NeedsBlockingSend(ControlEvent),
-    Disconnected,
-}
-
-fn try_send_while_locked(
-    tx: &Sender<ControlEvent>,
-    event: Option<ControlEvent>,
-) -> LockedSendStatus {
-    let Some(ev) = event else {
-        return LockedSendStatus::Done;
-    };
-    match tx.try_send(ev) {
-        Ok(()) => LockedSendStatus::Done,
-        Err(crossbeam_channel::TrySendError::Full(ev)) => LockedSendStatus::NeedsBlockingSend(ev),
-        Err(crossbeam_channel::TrySendError::Disconnected(_)) => LockedSendStatus::Disconnected,
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
+struct DispatchState {
+    pending: VecDeque<ControlEvent>,
+    flushing: bool,
+}
+
+enum DispatchAction {
+    Done,
+    SendLoop(ControlEvent),
+    Disconnected,
+}
+
+/// Preserves strict causal FIFO ordering of `ControlEvent`s across multiple threads
+/// (evdev workers + hold timer) into a potentially-bounded `Sender`, without holding
+/// the `HotkeyMatcher` mutex across blocking channel sends.
+struct EventDispatcher {
+    tx: Sender<ControlEvent>,
+    state: Mutex<DispatchState>,
+}
+
+impl EventDispatcher {
+    fn new(tx: Sender<ControlEvent>) -> Self {
+        Self {
+            tx,
+            state: Mutex::new(DispatchState {
+                pending: VecDeque::new(),
+                flushing: false,
+            }),
+        }
+    }
+
+    fn enqueue(&self, event: Option<ControlEvent>) -> DispatchAction {
+        let Some(ev) = event else {
+            return DispatchAction::Done;
+        };
+        let mut st = lock_unpoisoned(&self.state);
+        if st.flushing {
+            st.pending.push_back(ev);
+            return DispatchAction::Done;
+        }
+        if st.pending.is_empty() {
+            match self.tx.try_send(ev) {
+                Ok(()) => return DispatchAction::Done,
+                Err(crossbeam_channel::TrySendError::Full(ev)) => {
+                    st.flushing = true;
+                    return DispatchAction::SendLoop(ev);
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    return DispatchAction::Disconnected;
+                }
+            }
+        }
+        st.pending.push_back(ev);
+        st.flushing = true;
+        let first = st.pending.pop_front().expect("pending non-empty");
+        DispatchAction::SendLoop(first)
+    }
+
+    fn finish_send(&self, action: DispatchAction) -> bool {
+        let mut current = match action {
+            DispatchAction::Done => return true,
+            DispatchAction::Disconnected => return false,
+            DispatchAction::SendLoop(ev) => ev,
+        };
+        'outer: loop {
+            if self.tx.send(current).is_err() {
+                let mut st = lock_unpoisoned(&self.state);
+                st.pending.clear();
+                st.flushing = false;
+                return false;
+            }
+            let mut st = lock_unpoisoned(&self.state);
+            while let Some(queued) = st.pending.pop_front() {
+                match self.tx.try_send(queued) {
+                    Ok(()) => {}
+                    Err(crossbeam_channel::TrySendError::Full(ev)) => {
+                        current = ev;
+                        continue 'outer;
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        st.pending.clear();
+                        st.flushing = false;
+                        return false;
+                    }
+                }
+            }
+            st.flushing = false;
+            return true;
+        }
+    }
+}
+
+#[cfg(test)]
 fn run_hold_timer_loop(
     matcher: Arc<Mutex<HotkeyMatcher>>,
     hold_cv: Arc<Condvar>,
     tx: Sender<ControlEvent>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let mut guard = match matcher.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let dispatcher = Arc::new(EventDispatcher::new(tx));
+    run_hold_timer_loop_with_dispatcher(matcher, hold_cv, dispatcher, stop_flag);
+}
+
+fn run_hold_timer_loop_with_dispatcher(
+    matcher: Arc<Mutex<HotkeyMatcher>>,
+    hold_cv: Arc<Condvar>,
+    dispatcher: Arc<EventDispatcher>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut guard = lock_unpoisoned(&matcher);
 
     while !stop_flag.load(Ordering::Acquire) {
         match guard.pending_deadline() {
@@ -469,19 +682,17 @@ fn run_hold_timer_loop(
                 let now = Instant::now();
                 if now >= deadline {
                     let event = guard.poll_activation(now);
-                    match try_send_while_locked(&tx, event) {
-                        LockedSendStatus::Done => {}
-                        LockedSendStatus::NeedsBlockingSend(ctrl_ev) => {
+                    let action = dispatcher.enqueue(event);
+                    match action {
+                        DispatchAction::Done => {}
+                        DispatchAction::SendLoop(_) => {
                             drop(guard);
-                            if tx.send(ctrl_ev).is_err() {
+                            if !dispatcher.finish_send(action) {
                                 return;
                             }
-                            guard = match matcher.lock() {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
+                            guard = lock_unpoisoned(&matcher);
                         }
-                        LockedSendStatus::Disconnected => return,
+                        DispatchAction::Disconnected => return,
                     }
                 } else {
                     let (next_guard, _) = match hold_cv.wait_timeout(guard, deadline - now) {
@@ -493,6 +704,109 @@ fn run_hold_timer_loop(
             }
         }
     }
+}
+
+trait InputDeviceReader {
+    fn next_events(&mut self) -> std::io::Result<Vec<InputEvent>>;
+    fn key_state(&self) -> std::io::Result<AttributeSet<Key>>;
+}
+
+impl InputDeviceReader for evdev::raw_stream::RawDevice {
+    fn next_events(&mut self) -> std::io::Result<Vec<InputEvent>> {
+        Ok(self.fetch_events()?.collect())
+    }
+
+    fn key_state(&self) -> std::io::Result<AttributeSet<Key>> {
+        self.get_key_state()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_device_worker<D: InputDeviceReader>(
+    device_id: usize,
+    dev_name: &str,
+    mut device: D,
+    matcher_ref: &Arc<Mutex<HotkeyMatcher>>,
+    dispatcher: &Arc<EventDispatcher>,
+    released_cv_ref: &Arc<Condvar>,
+    hold_cv_ref: &Arc<Condvar>,
+    stop_ref: &Arc<AtomicBool>,
+) {
+    'worker: while !stop_ref.load(Ordering::Relaxed) {
+        match device.next_events() {
+            Ok(events) => {
+                for ev in events {
+                    if stop_ref.load(Ordering::Relaxed) {
+                        break 'worker;
+                    }
+                    if ev.event_type() == EventType::SYNCHRONIZATION
+                        && ev.code() == Synchronization::SYN_DROPPED.0
+                    {
+                        log::warn!("evdev SYN_DROPPED on {dev_name}; resyncing key state");
+                        match device.key_state() {
+                            Ok(key_state) => {
+                                let (action, all_released) = {
+                                    let mut m = lock_unpoisoned(matcher_ref);
+                                    let ctrl_ev = m.resync_device_keys(device_id, &key_state);
+                                    let released = !m.has_held_keys();
+                                    (dispatcher.enqueue(ctrl_ev), released)
+                                };
+                                hold_cv_ref.notify_all();
+                                if all_released {
+                                    released_cv_ref.notify_all();
+                                }
+                                if !dispatcher.finish_send(action) {
+                                    break 'worker;
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("evdev get_key_state failed on {dev_name}: {err}");
+                                break 'worker;
+                            }
+                        }
+                    } else if ev.event_type() == EventType::KEY {
+                        let key = Key::new(ev.code());
+                        let (action, all_released) = {
+                            let mut m = lock_unpoisoned(matcher_ref);
+                            let ctrl_ev = m.handle_device_key_at(
+                                device_id,
+                                key,
+                                ev.value(),
+                                Instant::now(),
+                            );
+                            let released = !m.has_held_keys();
+                            (dispatcher.enqueue(ctrl_ev), released)
+                        };
+                        if ev.value() != 2 {
+                            hold_cv_ref.notify_all();
+                        }
+                        if ev.value() == 0 && all_released {
+                            released_cv_ref.notify_all();
+                        }
+                        if !dispatcher.finish_send(action) {
+                            break 'worker;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("evdev read error on {dev_name}: {err}");
+                break;
+            }
+        }
+    }
+
+    let (action, all_released) = {
+        let mut m = lock_unpoisoned(matcher_ref);
+        let ctrl_ev = m.clear_device(device_id);
+        let released = !m.has_held_keys();
+        (dispatcher.enqueue(ctrl_ev), released)
+    };
+    hold_cv_ref.notify_all();
+    if all_released {
+        released_cv_ref.notify_all();
+    }
+    let _ = dispatcher.finish_send(action);
 }
 
 /// Monitors `/dev/input/event*` keyboard devices for global hotkeys via `evdev`.
@@ -538,68 +852,37 @@ impl HotkeyListener {
             released_cv: Arc::clone(&released_cv),
             hold_cv: Arc::clone(&hold_cv),
         };
+        let dispatcher = Arc::new(EventDispatcher::new(tx));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::new();
 
-        for (path, mut device) in evdev::enumerate() {
+        for (path, device) in evdev::raw_stream::enumerate() {
             if !is_keyboard_device(&device, main_binding.key, lang_binding.key) {
                 continue;
             }
             let dev_name = device.name().unwrap_or("unknown").to_string();
+            let device_id = workers.len();
             log::info!("Monitoring keyboard device: {} ({})", dev_name, path.display());
 
             let matcher_ref = Arc::clone(&matcher);
             let released_cv_ref = Arc::clone(&released_cv);
             let hold_cv_ref = Arc::clone(&hold_cv);
-            let tx_ref = tx.clone();
+            let dispatcher_ref = Arc::clone(&dispatcher);
             let stop_ref = Arc::clone(&stop_flag);
 
             let handle = thread::Builder::new()
-                .name(format!("voxtype-evdev-{}", workers.len()))
+                .name(format!("vibezap-evdev-{device_id}"))
                 .spawn(move || {
-                    while !stop_ref.load(Ordering::Relaxed) {
-                        match device.fetch_events() {
-                            Ok(events) => {
-                                for ev in events {
-                                    if ev.event_type() == EventType::KEY {
-                                        let key = Key::new(ev.code());
-                                        let (send_status, all_released) = {
-                                            let mut m = match matcher_ref.lock() {
-                                                Ok(m) => m,
-                                                Err(poisoned) => poisoned.into_inner(),
-                                            };
-                                            let ctrl_ev = m.handle_key_at(
-                                                key,
-                                                ev.value(),
-                                                Instant::now(),
-                                            );
-                                            let released = !m.has_held_keys();
-                                            (try_send_while_locked(&tx_ref, ctrl_ev), released)
-                                        };
-                                        if ev.value() != 2 {
-                                            hold_cv_ref.notify_all();
-                                        }
-                                        if ev.value() == 0 && all_released {
-                                            released_cv_ref.notify_all();
-                                        }
-                                        match send_status {
-                                            LockedSendStatus::Done => {}
-                                            LockedSendStatus::NeedsBlockingSend(ctrl_ev) => {
-                                                if tx_ref.send(ctrl_ev).is_err() {
-                                                    return;
-                                                }
-                                            }
-                                            LockedSendStatus::Disconnected => return,
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!("evdev read error on {dev_name}: {err}");
-                                break;
-                            }
-                        }
-                    }
+                    run_device_worker(
+                        device_id,
+                        &dev_name,
+                        device,
+                        &matcher_ref,
+                        &dispatcher_ref,
+                        &released_cv_ref,
+                        &hold_cv_ref,
+                        &stop_ref,
+                    );
                 })
                 .context("failed to spawn evdev listener thread")?;
 
@@ -614,12 +897,17 @@ impl HotkeyListener {
 
         let timer_matcher = Arc::clone(&matcher);
         let timer_cv = Arc::clone(&hold_cv);
-        let timer_tx = tx;
+        let timer_dispatcher = Arc::clone(&dispatcher);
         let timer_stop = Arc::clone(&stop_flag);
         let timer_worker = thread::Builder::new()
-            .name("voxtype-hold-timer".into())
+            .name("vibezap-hold-timer".into())
             .spawn(move || {
-                run_hold_timer_loop(timer_matcher, timer_cv, timer_tx, timer_stop);
+                run_hold_timer_loop_with_dispatcher(
+                    timer_matcher,
+                    timer_cv,
+                    timer_dispatcher,
+                    timer_stop,
+                );
             })
             .context("failed to spawn hold activation timer thread")?;
 
@@ -660,11 +948,37 @@ impl Drop for HotkeyListener {
     }
 }
 
-fn is_keyboard_device(device: &evdev::Device, key1: Key, key2: Key) -> bool {
-    if !device.supported_events().contains(EventType::KEY) {
+const VIRTUAL_KEYBOARD_NAME: &str = "vibezap-virtual-keyboard";
+
+fn is_keyboard_device(device: &evdev::raw_stream::RawDevice, key1: Key, key2: Key) -> bool {
+    is_keyboard_device_attrs(
+        device.name(),
+        device.input_id().bus_type(),
+        device.supported_events(),
+        device.supported_keys(),
+        key1,
+        key2,
+    )
+}
+
+fn is_keyboard_device_attrs(
+    name: Option<&str>,
+    bus_type: BusType,
+    supported_events: &AttributeSetRef<EventType>,
+    supported_keys: Option<&AttributeSetRef<Key>>,
+    key1: Key,
+    key2: Key,
+) -> bool {
+    if bus_type == BusType::BUS_VIRTUAL {
         return false;
     }
-    let Some(keys) = device.supported_keys() else {
+    if name.is_some_and(|n| n.eq_ignore_ascii_case(VIRTUAL_KEYBOARD_NAME)) {
+        return false;
+    }
+    if !supported_events.contains(EventType::KEY) {
+        return false;
+    }
+    let Some(keys) = supported_keys else {
         return false;
     };
     // Filter out mice/power buttons: require standard keyboard keys or the configured hotkey keys
@@ -695,7 +1009,7 @@ impl TextInjector {
 
         let uinput = VirtualDeviceBuilder::new()
             .context("failed to open /dev/uinput (ensure uinput permissions / udev rule)")?
-            .name("voxtype-virtual-keyboard")
+            .name("vibezap-virtual-keyboard")
             .with_keys(&keys)
             .context("failed to register virtual keyboard keys")?
             .build()
@@ -788,18 +1102,12 @@ impl TextInjector {
     }
 
     fn emit_chord(&mut self, modifiers: &[Key], key: Key) -> Result<()> {
-        for &m in modifiers {
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, m.code(), 1)])?;
-        }
-        thread::sleep(Duration::from_millis(12));
-        self.uinput.emit(&[InputEvent::new(EventType::KEY, key.code(), 1)])?;
-        thread::sleep(Duration::from_millis(12));
-        self.uinput.emit(&[InputEvent::new(EventType::KEY, key.code(), 0)])?;
-        thread::sleep(Duration::from_millis(12));
-        for &m in modifiers.iter().rev() {
-            self.uinput.emit(&[InputEvent::new(EventType::KEY, m.code(), 0)])?;
-        }
-        Ok(())
+        let uinput = &mut self.uinput;
+        emit_chord_with(modifiers, key, Duration::from_millis(12), |k, val| {
+            uinput
+                .emit(&[InputEvent::new(EventType::KEY, k.code(), val)])
+                .map_err(Into::into)
+        })
     }
 
     fn emit_paste(&mut self, is_terminal: bool) -> Result<()> {
@@ -820,6 +1128,69 @@ enum PasteShortcut {
     CtrlV,
     CtrlShiftV,
     ShiftInsert,
+}
+
+fn emit_chord_with<F>(
+    modifiers: &[Key],
+    key: Key,
+    step_delay: Duration,
+    mut emit: F,
+) -> Result<()>
+where
+    F: FnMut(Key, i32) -> Result<()>,
+{
+    let mut pressed_count = 0usize;
+    for &m in modifiers {
+        if let Err(err) = emit(m, 1) {
+            release_modifiers_best_effort(&modifiers[..pressed_count], &mut emit);
+            return Err(err);
+        }
+        pressed_count += 1;
+    }
+
+    if !step_delay.is_zero() {
+        thread::sleep(step_delay);
+    }
+
+    if let Err(err) = emit(key, 1) {
+        release_modifiers_best_effort(&modifiers[..pressed_count], &mut emit);
+        return Err(err);
+    }
+
+    if !step_delay.is_zero() {
+        thread::sleep(step_delay);
+    }
+
+    if let Err(err) = emit(key, 0) {
+        release_modifiers_best_effort(&modifiers[..pressed_count], &mut emit);
+        return Err(err);
+    }
+
+    if !step_delay.is_zero() {
+        thread::sleep(step_delay);
+    }
+
+    let mut first_release_err: Option<anyhow::Error> = None;
+    for &m in modifiers[..pressed_count].iter().rev() {
+        if let Err(err) = emit(m, 0) {
+            if first_release_err.is_none() {
+                first_release_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_release_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn release_modifiers_best_effort<F>(modifiers: &[Key], emit: &mut F)
+where
+    F: FnMut(Key, i32) -> Result<()>,
+{
+    for &m in modifiers.iter().rev() {
+        let _ = emit(m, 0);
+    }
 }
 
 fn choose_paste_shortcut(wayland: bool, active_window_class: Option<&str>) -> PasteShortcut {
@@ -889,10 +1260,75 @@ pub fn is_terminal_window_class(window_class: &str) -> bool {
         .any(|term| lower.contains(term))
 }
 
+const WINDOW_CLASS_CMD_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(1000);
+
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut poll_interval = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(poll_interval.min(deadline - now));
+                poll_interval = (poll_interval * 2).min(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut reader = stdout;
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+    let status = wait_child_with_timeout(&mut child, timeout)?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn run_command_status_with_timeout(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    wait_child_with_timeout(&mut child, timeout).is_some_and(|s| s.success())
+}
+
 fn detect_active_window_class() -> Option<String> {
     // 1. Try GNOME Shell D-Bus Eval (works when unsafe-mode or eval is enabled)
-    if let Ok(out) = Command::new("gdbus")
-        .args([
+    if let Some(stdout) = run_command_stdout_with_timeout(
+        "gdbus",
+        &[
             "call",
             "--session",
             "--dest",
@@ -902,33 +1338,26 @@ fn detect_active_window_class() -> Option<String> {
             "--method",
             "org.gnome.Shell.Eval",
             "global.display.focus_window ? global.display.focus_window.get_wm_class() : ''",
-        ])
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(parsed) = parse_gnome_eval_string(&stdout) {
-                if !parsed.is_empty() {
-                    return Some(parsed);
-                }
+        ],
+        WINDOW_CLASS_CMD_TIMEOUT,
+    ) {
+        if let Some(parsed) = parse_gnome_eval_string(&stdout) {
+            if !parsed.is_empty() {
+                return Some(parsed);
             }
         }
     }
 
     // 2. Try Hyprland IPC if running under Hyprland
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        if let Ok(out) = Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Some(cls) = parse_json_string_field(&stdout, "class") {
-                    if !cls.is_empty() {
-                        return Some(cls);
-                    }
+        if let Some(stdout) = run_command_stdout_with_timeout(
+            "hyprctl",
+            &["activewindow", "-j"],
+            WINDOW_CLASS_CMD_TIMEOUT,
+        ) {
+            if let Some(cls) = parse_json_string_field(&stdout, "class") {
+                if !cls.is_empty() {
+                    return Some(cls);
                 }
             }
         }
@@ -936,33 +1365,28 @@ fn detect_active_window_class() -> Option<String> {
 
     // 3. Try Sway IPC if running under Sway
     if std::env::var_os("SWAYSOCK").is_some() {
-        if let Ok(out) = Command::new("swaymsg")
-            .args(["-t", "get_tree"])
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Some(cls) = parse_sway_focused_app_id(&stdout) {
-                    if !cls.is_empty() {
-                        return Some(cls);
-                    }
+        if let Some(stdout) = run_command_stdout_with_timeout(
+            "swaymsg",
+            &["-t", "get_tree"],
+            WINDOW_CLASS_CMD_TIMEOUT,
+        ) {
+            if let Some(cls) = parse_sway_focused_app_id(&stdout) {
+                if !cls.is_empty() {
+                    return Some(cls);
                 }
             }
         }
     }
 
     // 4. Try xdotool (works on X11 and XWayland apps)
-    if let Ok(out) = Command::new("xdotool")
-        .args(["getactivewindow", "getwindowclassname"])
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let cls = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !cls.is_empty() {
-                return Some(cls);
-            }
+    if let Some(stdout) = run_command_stdout_with_timeout(
+        "xdotool",
+        &["getactivewindow", "getwindowclassname"],
+        WINDOW_CLASS_CMD_TIMEOUT,
+    ) {
+        let cls = stdout.trim().to_string();
+        if !cls.is_empty() {
+            return Some(cls);
         }
     }
 
@@ -1005,7 +1429,12 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-fn try_pipe_command(program: &str, args: &[&str], input: &str) -> bool {
+fn try_pipe_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    input: &str,
+    timeout: Duration,
+) -> bool {
     let Ok(mut child) = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -1015,23 +1444,27 @@ fn try_pipe_command(program: &str, args: &[&str], input: &str) -> bool {
     else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
+    let writer = child.stdin.take().map(|mut stdin| {
+        let data = input.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
+    let Some(status) = wait_child_with_timeout(&mut child, timeout) else {
+        return false;
+    };
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    child.wait().is_ok_and(|s| s.success())
+    status.success()
+}
+
+fn try_pipe_command(program: &str, args: &[&str], input: &str) -> bool {
+    try_pipe_command_with_timeout(program, args, input, CLIPBOARD_CMD_TIMEOUT)
 }
 
 fn try_read_command(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if output.status.success() {
-        String::from_utf8(output.stdout).ok()
-    } else {
-        None
-    }
+    run_command_stdout_with_timeout(program, args, CLIPBOARD_CMD_TIMEOUT)
 }
 
 fn get_clipboard_text(cb: Option<&mut arboard::Clipboard>) -> Option<String> {
@@ -1106,12 +1539,7 @@ fn set_primary_clipboard(text: &str) -> Result<()> {
 
 fn clear_clipboard(cb: Option<&mut arboard::Clipboard>) {
     if is_wayland()
-        && Command::new("wl-copy")
-            .arg("--clear")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        && run_command_status_with_timeout("wl-copy", &["--clear"], CLIPBOARD_CMD_TIMEOUT)
     {
         return;
     }
@@ -1130,11 +1558,7 @@ fn clear_clipboard(cb: Option<&mut arboard::Clipboard>) {
         return;
     }
 
-    let _ = Command::new("xsel")
-        .args(["-b", "-c"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = run_command_status_with_timeout("xsel", &["-b", "-c"], CLIPBOARD_CMD_TIMEOUT);
 }
 
 #[cfg(test)]
@@ -1712,5 +2136,802 @@ mod tests {
             assert!(m.pending_deadline().is_some());
             assert_eq!(m.handle_key(Key::KEY_F9, 0), None);
         }
+    }
+
+    #[test]
+    fn hold_to_talk_multi_cycle_and_sticky_main_active_recovery() {
+        let main = HotkeyBinding::parse("F9").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let delay = Duration::from_millis(500);
+        let mut matcher = HotkeyMatcher::with_hold_delay(main, lang, HotkeyMode::HoldToTalk, delay);
+        let mut t = Instant::now();
+
+        for _cycle in 0..4 {
+            // Quick tap cancelled before delay
+            assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t), None);
+            assert!(matcher.pending_deadline().is_some());
+            assert_eq!(
+                matcher.handle_key_at(Key::KEY_F9, 0, t + Duration::from_millis(200)),
+                None
+            );
+            assert!(matcher.pending_deadline().is_none());
+
+            // Full hold past delay
+            t += Duration::from_secs(1);
+            assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t), None);
+            assert_eq!(
+                matcher.poll_activation(t + delay),
+                Some(ControlEvent::HotkeyPressed)
+            );
+            assert!(matcher.main_active);
+            assert_eq!(
+                matcher.handle_key_at(Key::KEY_F9, 0, t + delay + Duration::from_millis(100)),
+                Some(ControlEvent::HotkeyReleased)
+            );
+            assert!(!matcher.main_active);
+            t += Duration::from_secs(1);
+        }
+
+        // Simulate sticky main_active == true in HoldToTalk delay>0:
+        // a new key press must clear sticky main_active and re-arm pending_deadline.
+        matcher.main_active = true;
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t), None);
+        assert!(!matcher.main_active);
+        assert_eq!(matcher.pending_deadline(), Some(t + delay));
+        assert_eq!(
+            matcher.poll_activation(t + delay),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        assert!(matcher.main_active);
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_F9, 0, t + delay + Duration::from_millis(50)),
+            Some(ControlEvent::HotkeyReleased)
+        );
+    }
+
+    #[test]
+    fn poll_activation_clears_pending_deadline_when_main_active_true_no_busy_spin() {
+        let main = HotkeyBinding::parse("F9").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let mut matcher = HotkeyMatcher::with_hold_delay(
+            main,
+            lang,
+            HotkeyMode::HoldToTalk,
+            Duration::from_millis(100),
+        );
+        let t0 = Instant::now();
+        matcher.main_active = true;
+        matcher.pending_deadline = Some(t0);
+
+        // Must clear pending_deadline even though main_active == true
+        assert_eq!(matcher.poll_activation(t0), None);
+        assert!(matcher.pending_deadline().is_none());
+
+        // Verify run_hold_timer_loop also clears pending_deadline without busy-spinning
+        let matcher = Arc::new(Mutex::new(matcher));
+        {
+            let mut m = matcher.lock().unwrap();
+            m.main_active = true;
+            m.pending_deadline = Some(Instant::now() + Duration::from_millis(10));
+        }
+        let hold_cv = Arc::new(Condvar::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+
+        let timer = thread::spawn({
+            let matcher = Arc::clone(&matcher);
+            let hold_cv = Arc::clone(&hold_cv);
+            let stop_flag = Arc::clone(&stop_flag);
+            move || run_hold_timer_loop(matcher, hold_cv, tx, stop_flag)
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        {
+            let m = matcher.lock().unwrap();
+            assert!(m.pending_deadline().is_none());
+        }
+        assert!(rx.try_recv().is_err());
+
+        {
+            let _guard = matcher.lock().unwrap();
+            stop_flag.store(true, Ordering::Release);
+        }
+        hold_cv.notify_all();
+        timer.join().unwrap();
+    }
+
+    #[test]
+    fn esc_clears_pending_deadline_and_main_active() {
+        let main = HotkeyBinding::parse("F9").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let delay = Duration::from_millis(500);
+        let mut matcher = HotkeyMatcher::with_hold_delay(main, lang, HotkeyMode::HoldToTalk, delay);
+        let t0 = Instant::now();
+
+        // Case A: Esc while pending_deadline is armed
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t0), None);
+        assert!(matcher.pending_deadline().is_some());
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_ESC, 1, t0 + Duration::from_millis(100)),
+            Some(ControlEvent::CancelRecording)
+        );
+        assert!(matcher.pending_deadline().is_none());
+        assert!(!matcher.main_active);
+        assert_eq!(matcher.poll_activation(t0 + Duration::from_secs(2)), None);
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 0, t0 + Duration::from_secs(2)), None);
+
+        // Case B: Esc while main_active == true
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t1), None);
+        assert_eq!(
+            matcher.poll_activation(t1 + delay),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        assert!(matcher.main_active);
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_ESC, 1, t1 + delay + Duration::from_millis(50)),
+            Some(ControlEvent::CancelRecording)
+        );
+        assert!(!matcher.main_active);
+        assert!(matcher.pending_deadline().is_none());
+        // Releasing F9 after CancelRecording emits nothing
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_F9, 0, t1 + delay + Duration::from_millis(100)),
+            None
+        );
+
+        // Ctrl+Esc does NOT trigger CancelRecording or clear main_active
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(matcher.handle_key_at(Key::KEY_LEFTCTRL, 1, t2), None);
+        assert_eq!(matcher.handle_key_at(Key::KEY_ESC, 1, t2), None);
+        assert_eq!(matcher.handle_key_at(Key::KEY_ESC, 0, t2), None);
+        assert_eq!(matcher.handle_key_at(Key::KEY_LEFTCTRL, 0, t2), None);
+    }
+
+    #[test]
+    fn set_hotkey_mode_resets_main_active() {
+        let main = HotkeyBinding::parse("F9").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let delay = Duration::from_millis(200);
+        let mut matcher = HotkeyMatcher::with_hold_delay(main, lang, HotkeyMode::HoldToTalk, delay);
+        let t0 = Instant::now();
+
+        // Active in HoldToTalk -> switch to Toggle resets main_active
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t0), None);
+        assert_eq!(
+            matcher.poll_activation(t0 + delay),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        assert!(matcher.main_active);
+        matcher.set_hotkey_mode(HotkeyMode::Toggle);
+        assert!(!matcher.main_active);
+        assert!(matcher.pending_deadline().is_none());
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 0, t0 + delay), None);
+
+        // Active in Toggle -> switch to HoldToTalk resets main_active
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_F9, 1, t0 + Duration::from_secs(1)),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        assert!(matcher.main_active);
+        matcher.set_hotkey_mode(HotkeyMode::HoldToTalk);
+        assert!(!matcher.main_active);
+        assert_eq!(
+            matcher.handle_key_at(Key::KEY_F9, 0, t0 + Duration::from_secs(1)),
+            None
+        );
+
+        // Active in HoldToTalk -> set_hotkey_mode(HoldToTalk) also resets main_active
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(matcher.handle_key_at(Key::KEY_F9, 1, t1), None);
+        assert_eq!(
+            matcher.poll_activation(t1 + delay),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        matcher.set_hotkey_mode(HotkeyMode::HoldToTalk);
+        assert!(!matcher.main_active);
+    }
+
+    #[test]
+    fn modifier_released_only_stops_when_required_modifier_released() {
+        // Case 1: Ctrl+Grave -> releasing extra Shift/Alt must NOT stop main_active
+        let main = HotkeyBinding::parse("Ctrl+Grave").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let mut matcher = HotkeyMatcher::new(main, lang);
+
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTCTRL, 1), None);
+        assert_eq!(
+            matcher.handle_key(Key::KEY_GRAVE, 1),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        // Press & release extra non-required modifiers while Ctrl+Grave is active
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTSHIFT, 1), None);
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTALT, 1), None);
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTSHIFT, 0), None);
+        assert!(matcher.main_active);
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTALT, 0), None);
+        assert!(matcher.main_active);
+
+        // Also pressing RightCtrl and releasing LeftCtrl keeps Ctrl satisfied
+        assert_eq!(matcher.handle_key(Key::KEY_RIGHTCTRL, 1), None);
+        assert_eq!(matcher.handle_key(Key::KEY_LEFTCTRL, 0), None);
+        assert!(matcher.main_active);
+
+        // Releasing the last required Ctrl stops main_active
+        assert_eq!(
+            matcher.handle_key(Key::KEY_RIGHTCTRL, 0),
+            Some(ControlEvent::HotkeyReleased)
+        );
+        assert!(!matcher.main_active);
+        assert_eq!(matcher.handle_key(Key::KEY_GRAVE, 0), None);
+
+        // Case 2: F9 (no required modifiers) -> pressing & releasing any modifier does not stop F9
+        let mut f9_matcher = HotkeyMatcher::new(HotkeyBinding::parse("F9").unwrap(), lang);
+        assert_eq!(
+            f9_matcher.handle_key(Key::KEY_F9, 1),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        assert_eq!(f9_matcher.handle_key(Key::KEY_LEFTCTRL, 1), None);
+        assert_eq!(f9_matcher.handle_key(Key::KEY_LEFTALT, 1), None);
+        assert_eq!(f9_matcher.handle_key(Key::KEY_LEFTCTRL, 0), None);
+        assert!(f9_matcher.main_active);
+        assert_eq!(f9_matcher.handle_key(Key::KEY_LEFTALT, 0), None);
+        assert!(f9_matcher.main_active);
+        assert_eq!(
+            f9_matcher.handle_key(Key::KEY_F9, 0),
+            Some(ControlEvent::HotkeyReleased)
+        );
+    }
+
+    #[test]
+    fn toggle_mode_multi_cycle_with_modifiers_and_esc() {
+        let main = HotkeyBinding::parse("Ctrl+Grave").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let mut matcher = HotkeyMatcher::with_hold_delay(
+            main,
+            lang,
+            HotkeyMode::Toggle,
+            Duration::from_millis(2000),
+        );
+        let t0 = Instant::now();
+
+        for i in 0..3 {
+            let t = t0 + Duration::from_secs(i);
+            assert_eq!(matcher.handle_key_at(Key::KEY_LEFTCTRL, 1, t), None);
+            assert_eq!(
+                matcher.handle_key_at(Key::KEY_GRAVE, 1, t),
+                Some(ControlEvent::HotkeyPressed)
+            );
+            assert_eq!(
+                matcher.handle_key_at(Key::KEY_GRAVE, 0, t),
+                Some(ControlEvent::HotkeyReleased)
+            );
+            assert_eq!(matcher.handle_key_at(Key::KEY_LEFTCTRL, 0, t), None);
+        }
+        assert_eq!(matcher.handle_key_at(Key::KEY_ESC, 1, t0), Some(ControlEvent::CancelRecording));
+        assert!(!matcher.has_held_keys());
+    }
+
+    #[test]
+    fn is_keyboard_device_excludes_virtual_keyboard_and_bus_virtual() {
+        let mut events = AttributeSet::<EventType>::new();
+        events.insert(EventType::KEY);
+
+        let mut keys = AttributeSet::<Key>::new();
+        keys.insert(Key::KEY_ENTER);
+        keys.insert(Key::KEY_LEFTCTRL);
+        keys.insert(Key::KEY_GRAVE);
+        keys.insert(Key::KEY_L);
+
+        assert!(is_keyboard_device_attrs(
+            Some("AT Translated Set 2 keyboard"),
+            BusType::BUS_I8042,
+            &events,
+            Some(&keys),
+            Key::KEY_GRAVE,
+            Key::KEY_L,
+        ));
+        assert!(!is_keyboard_device_attrs(
+            Some("vibezap-virtual-keyboard"),
+            BusType::BUS_USB,
+            &events,
+            Some(&keys),
+            Key::KEY_GRAVE,
+            Key::KEY_L,
+        ));
+        assert!(!is_keyboard_device_attrs(
+            Some("VibeZap-Virtual-Keyboard"),
+            BusType::BUS_USB,
+            &events,
+            Some(&keys),
+            Key::KEY_GRAVE,
+            Key::KEY_L,
+        ));
+        assert!(!is_keyboard_device_attrs(
+            Some("Some Virtual Input"),
+            BusType::BUS_VIRTUAL,
+            &events,
+            Some(&keys),
+            Key::KEY_GRAVE,
+            Key::KEY_L,
+        ));
+
+        let mut mouse_keys = AttributeSet::<Key>::new();
+        mouse_keys.insert(Key::BTN_LEFT);
+        assert!(!is_keyboard_device_attrs(
+            Some("USB Optical Mouse"),
+            BusType::BUS_USB,
+            &events,
+            Some(&mouse_keys),
+            Key::KEY_GRAVE,
+            Key::KEY_L,
+        ));
+    }
+
+    #[test]
+    fn emit_chord_releases_modifiers_on_error_and_emits_in_order() {
+        let mods = [Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT];
+        let trigger = Key::KEY_V;
+
+        // Success path
+        let mut log = Vec::new();
+        emit_chord_with(&mods, trigger, Duration::ZERO, |k, v| {
+            log.push((k, v));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            log,
+            vec![
+                (Key::KEY_LEFTCTRL, 1),
+                (Key::KEY_LEFTSHIFT, 1),
+                (Key::KEY_V, 1),
+                (Key::KEY_V, 0),
+                (Key::KEY_LEFTSHIFT, 0),
+                (Key::KEY_LEFTCTRL, 0),
+            ]
+        );
+
+        // Failure at every step 0..=5 must attempt release of all already-pressed modifiers
+        for fail_step in 0..6 {
+            let mut step = 0usize;
+            let mut events = Vec::new();
+            let mut active_mods = Vec::new();
+            let res = emit_chord_with(&mods, trigger, Duration::ZERO, |k, v| {
+                events.push((k, v));
+                let current = step;
+                step += 1;
+                if current == fail_step {
+                    return Err(anyhow!("injected uinput failure at step {current}"));
+                }
+                if k != trigger {
+                    if v == 1 {
+                        active_mods.push(k);
+                    } else if let Some(pos) = active_mods.iter().rposition(|&m| m == k) {
+                        active_mods.remove(pos);
+                    }
+                }
+                Ok(())
+            });
+            assert!(res.is_err(), "expected error at fail_step={fail_step}");
+            match fail_step {
+                4 => {
+                    // Step 4 is LEFTSHIFT release failing: release of LEFTSHIFT was attempted,
+                    // AND cleanup continued to release LEFTCTRL as well.
+                    assert!(events.contains(&(Key::KEY_LEFTSHIFT, 0)));
+                    assert!(events.contains(&(Key::KEY_LEFTCTRL, 0)));
+                    assert_eq!(active_mods, vec![Key::KEY_LEFTSHIFT]);
+                }
+                5 => {
+                    // Step 5 is LEFTCTRL release failing: release of LEFTCTRL was attempted.
+                    assert!(events.contains(&(Key::KEY_LEFTCTRL, 0)));
+                    assert_eq!(active_mods, vec![Key::KEY_LEFTCTRL]);
+                }
+                _ => {
+                    assert!(
+                        active_mods.is_empty(),
+                        "modifiers remained pressed at fail_step={fail_step}: {active_mods:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subprocess_helpers_enforce_timeouts_and_capture_output() {
+        assert_eq!(
+            run_command_stdout_with_timeout(
+                "sh",
+                &["-c", "printf 'Alacritty'"],
+                Duration::from_millis(500),
+            )
+            .as_deref(),
+            Some("Alacritty")
+        );
+        assert!(run_command_status_with_timeout(
+            "sh",
+            &["-c", "true"],
+            Duration::from_millis(500),
+        ));
+        assert!(try_pipe_command_with_timeout(
+            "sh",
+            &["-c", "cat >/dev/null"],
+            "hello clipboard",
+            Duration::from_millis(500),
+        ));
+
+        let start = Instant::now();
+        assert_eq!(
+            run_command_stdout_with_timeout("sh", &["-c", "sleep 5"], Duration::from_millis(40)),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_millis(400));
+
+        let start = Instant::now();
+        assert!(!run_command_status_with_timeout(
+            "sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(40),
+        ));
+        assert!(start.elapsed() < Duration::from_millis(400));
+
+        let start = Instant::now();
+        assert!(!try_pipe_command_with_timeout(
+            "sh",
+            &["-c", "sleep 5"],
+            "payload",
+            Duration::from_millis(40),
+        ));
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    enum MockStep {
+        Events(Vec<InputEvent>),
+        Err(std::io::ErrorKind, &'static str),
+        WaitSignal(Arc<(Mutex<bool>, Condvar)>),
+    }
+
+    struct MockDeviceSync {
+        steps: VecDeque<MockStep>,
+        key_states: Mutex<VecDeque<std::io::Result<AttributeSet<Key>>>>,
+    }
+
+    impl InputDeviceReader for MockDeviceSync {
+        fn next_events(&mut self) -> std::io::Result<Vec<InputEvent>> {
+            match self.steps.pop_front() {
+                Some(MockStep::Events(evs)) => Ok(evs),
+                Some(MockStep::Err(kind, msg)) => Err(std::io::Error::new(kind, msg)),
+                Some(MockStep::WaitSignal(sig)) => {
+                    let (lock, cv) = &*sig;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "done"))
+                }
+                None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")),
+            }
+        }
+
+        fn key_state(&self) -> std::io::Result<AttributeSet<Key>> {
+            self.key_states
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(AttributeSet::new()))
+        }
+    }
+
+    #[test]
+    fn multi_device_held_keys_syn_dropped_and_worker_disconnect_cleanup() {
+        let main = HotkeyBinding::parse("Ctrl+Grave").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let t0 = Instant::now();
+
+        // Pure multi-device tracking:
+        // Device 0 holds LeftCtrl, Device 1 presses Grave -> HotkeyPressed
+        let mut matcher = HotkeyMatcher::new(main, lang);
+        assert_eq!(matcher.handle_device_key_at(0, Key::KEY_LEFTCTRL, 1, t0), None);
+        assert_eq!(
+            matcher.handle_device_key_at(1, Key::KEY_GRAVE, 1, t0),
+            Some(ControlEvent::HotkeyPressed)
+        );
+        // Device 1 also presses LeftCtrl, then releases LeftCtrl -> Device 0 still holds it
+        assert_eq!(matcher.handle_device_key_at(1, Key::KEY_LEFTCTRL, 1, t0), None);
+        assert_eq!(matcher.handle_device_key_at(1, Key::KEY_LEFTCTRL, 0, t0), None);
+        assert!(matcher.main_active);
+        // Device 0 disconnects -> LeftCtrl released -> HotkeyReleased, Grave still held on Device 1
+        assert_eq!(matcher.clear_device(0), Some(ControlEvent::HotkeyReleased));
+        assert!(matcher.has_held_keys());
+        assert_eq!(matcher.clear_device(1), None);
+        assert!(!matcher.has_held_keys());
+
+        // Worker loop: SYN_DROPPED resync via get_key_state() + disconnect cleanup
+        let matcher = Arc::new(Mutex::new(HotkeyMatcher::new(main, lang)));
+        let released_cv = Arc::new(Condvar::new());
+        let hold_cv = Arc::new(Condvar::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let dispatcher = Arc::new(EventDispatcher::new(tx));
+        let waiter = HotkeyReleaseWaiter {
+            matcher: Arc::clone(&matcher),
+            released_cv: Arc::clone(&released_cv),
+            hold_cv: Arc::clone(&hold_cv),
+        };
+
+        let mut after_drop_1 = AttributeSet::<Key>::new();
+        after_drop_1.insert(Key::KEY_LEFTCTRL);
+        let dev0_sig = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let dev0 = MockDeviceSync {
+            steps: VecDeque::from(vec![
+                MockStep::Events(vec![
+                    InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1),
+                    InputEvent::new(EventType::KEY, Key::KEY_GRAVE.code(), 1),
+                ]),
+                // First SYN_DROPPED: Grave was released, LeftCtrl still held
+                MockStep::Events(vec![InputEvent::new(
+                    EventType::SYNCHRONIZATION,
+                    Synchronization::SYN_DROPPED.0,
+                    0,
+                )]),
+                MockStep::WaitSignal(Arc::clone(&dev0_sig)),
+            ]),
+            key_states: Mutex::new(VecDeque::from(vec![Ok(after_drop_1)])),
+        };
+
+        let worker = thread::spawn({
+            let matcher = Arc::clone(&matcher);
+            let dispatcher = Arc::clone(&dispatcher);
+            let released_cv = Arc::clone(&released_cv);
+            let hold_cv = Arc::clone(&hold_cv);
+            let stop_flag = Arc::clone(&stop_flag);
+            move || {
+                run_device_worker(
+                    0,
+                    "mock-kbd-0",
+                    dev0,
+                    &matcher,
+                    &dispatcher,
+                    &released_cv,
+                    &hold_cv,
+                    &stop_flag,
+                )
+            }
+        });
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            ControlEvent::HotkeyPressed
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            ControlEvent::HotkeyReleased
+        );
+
+        // LeftCtrl is still held, so waiter times out until dev0 disconnects
+        let timed_out = waiter.wait_until_released(Duration::from_millis(25));
+        assert!(!timed_out.all_released);
+        assert!(timed_out.remaining.ctrl);
+
+        // Trigger dev0 disconnect (Err) -> cleanup releases LeftCtrl and wakes waiter
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let (lock, cv) = &*dev0_sig;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        });
+
+        let woke = waiter.wait_until_released(Duration::from_millis(500));
+        releaser.join().unwrap();
+        worker.join().unwrap();
+        assert!(woke.all_released);
+        assert_eq!(woke.remaining, HeldKeyState::default());
+
+        // Worker disconnect while main_active == true must emit HotkeyReleased
+        let matcher2 = Arc::new(Mutex::new(HotkeyMatcher::new(main, lang)));
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        let dispatcher2 = Arc::new(EventDispatcher::new(tx2));
+        let dev_err = MockDeviceSync {
+            steps: VecDeque::from(vec![
+                MockStep::Events(vec![
+                    InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 1),
+                    InputEvent::new(EventType::KEY, Key::KEY_GRAVE.code(), 1),
+                ]),
+                MockStep::Err(std::io::ErrorKind::BrokenPipe, "unplugged"),
+            ]),
+            key_states: Mutex::new(VecDeque::new()),
+        };
+        run_device_worker(
+            0,
+            "mock-unplug",
+            dev_err,
+            &matcher2,
+            &dispatcher2,
+            &released_cv,
+            &hold_cv,
+            &stop_flag,
+        );
+        assert_eq!(rx2.try_recv().unwrap(), ControlEvent::HotkeyPressed);
+        assert_eq!(rx2.try_recv().unwrap(), ControlEvent::HotkeyReleased);
+        assert!(!matcher2.lock().unwrap().has_held_keys());
+    }
+
+    #[test]
+    fn bounded_channel_preserves_causal_ordering_under_contention() {
+        // 1. Deterministic bounded(1) handoff test:
+        // Channel is pre-filled with Quit so Thread A's HotkeyPressed returns SendLoop.
+        // Thread B enqueues HotkeyReleased while Thread A hasn't completed tx.send yet.
+        // Consumer must receive [Quit, HotkeyPressed, HotkeyReleased], never inverted.
+        let (tx, rx) = crossbeam_channel::bounded::<ControlEvent>(1);
+        tx.send(ControlEvent::Quit).unwrap();
+        let dispatcher = Arc::new(EventDispatcher::new(tx));
+
+        let main = HotkeyBinding::parse("F9").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let matcher = Arc::new(Mutex::new(HotkeyMatcher::new(main, lang)));
+
+        let action_a = {
+            let mut m = matcher.lock().unwrap();
+            let ev = m.handle_device_key_at(0, Key::KEY_F9, 1, Instant::now());
+            dispatcher.enqueue(ev)
+        };
+        assert!(matches!(action_a, DispatchAction::SendLoop(ControlEvent::HotkeyPressed)));
+
+        let thread_a = thread::spawn({
+            let dispatcher = Arc::clone(&dispatcher);
+            move || {
+                thread::sleep(Duration::from_millis(20));
+                assert!(dispatcher.finish_send(action_a));
+            }
+        });
+
+        // Thread B runs BEFORE Thread A completes tx.send, and after a slot opens when rx pops Quit
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)).unwrap(), ControlEvent::Quit);
+        let action_b = {
+            let mut m = matcher.lock().unwrap();
+            let ev = m.handle_device_key_at(0, Key::KEY_F9, 0, Instant::now());
+            dispatcher.enqueue(ev)
+        };
+        assert!(dispatcher.finish_send(action_b));
+
+        let first = rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        let second = rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        thread_a.join().unwrap();
+        assert_eq!(
+            (first, second),
+            (ControlEvent::HotkeyPressed, ControlEvent::HotkeyReleased)
+        );
+
+        // 2. Concurrent multi-producer stress test on bounded(1) channel
+        let (tx, rx) = crossbeam_channel::bounded::<ControlEvent>(1);
+        let dispatcher = Arc::new(EventDispatcher::new(tx));
+        let matcher = Arc::new(Mutex::new(HotkeyMatcher::with_hold_delay(
+            main,
+            lang,
+            HotkeyMode::HoldToTalk,
+            Duration::from_millis(2),
+        )));
+        let hold_cv = Arc::new(Condvar::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let timer = thread::spawn({
+            let matcher = Arc::clone(&matcher);
+            let hold_cv = Arc::clone(&hold_cv);
+            let dispatcher = Arc::clone(&dispatcher);
+            let stop_flag = Arc::clone(&stop_flag);
+            move || run_hold_timer_loop_with_dispatcher(matcher, hold_cv, dispatcher, stop_flag)
+        });
+
+        let producer = thread::spawn({
+            let matcher = Arc::clone(&matcher);
+            let hold_cv = Arc::clone(&hold_cv);
+            let dispatcher = Arc::clone(&dispatcher);
+            move || {
+                for _ in 0..40 {
+                    let act = {
+                        let mut m = matcher.lock().unwrap();
+                        let ev = m.handle_device_key_at(0, Key::KEY_F9, 1, Instant::now());
+                        dispatcher.enqueue(ev)
+                    };
+                    hold_cv.notify_all();
+                    assert!(dispatcher.finish_send(act));
+
+                    thread::sleep(Duration::from_millis(4));
+
+                    let act = {
+                        let mut m = matcher.lock().unwrap();
+                        let ev = m.handle_device_key_at(0, Key::KEY_F9, 0, Instant::now());
+                        dispatcher.enqueue(ev)
+                    };
+                    hold_cv.notify_all();
+                    assert!(dispatcher.finish_send(act));
+                }
+            }
+        });
+
+        let consumer = thread::spawn(move || {
+            let mut collected = Vec::new();
+            while let Ok(ev) = rx.recv() {
+                collected.push(ev);
+                thread::sleep(Duration::from_millis(1));
+            }
+            collected
+        });
+
+        producer.join().unwrap();
+        {
+            let _g = matcher.lock().unwrap();
+            stop_flag.store(true, Ordering::Release);
+        }
+        hold_cv.notify_all();
+        timer.join().unwrap();
+        drop(dispatcher);
+
+        let received = consumer.join().unwrap();
+        assert!(!received.is_empty());
+        // Every HotkeyPressed must be matched immediately by HotkeyReleased in strict alternating order
+        assert_eq!(received.len() % 2, 0, "unpaired events: {received:?}");
+        for pair in received.chunks_exact(2) {
+            assert_eq!(
+                pair,
+                &[ControlEvent::HotkeyPressed, ControlEvent::HotkeyReleased]
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_multi_device_modifier_waiter_unblocks_only_when_all_devices_release() {
+        let main = HotkeyBinding::parse("Ctrl+Grave").unwrap();
+        let lang = HotkeyBinding::parse("Ctrl+Alt+L").unwrap();
+        let matcher = Arc::new(Mutex::new(HotkeyMatcher::new(main, lang)));
+        let released_cv = Arc::new(Condvar::new());
+        let hold_cv = Arc::new(Condvar::new());
+        let waiter = HotkeyReleaseWaiter {
+            matcher: Arc::clone(&matcher),
+            released_cv: Arc::clone(&released_cv),
+            hold_cv: Arc::clone(&hold_cv),
+        };
+
+        {
+            let mut m = matcher.lock().unwrap();
+            assert_eq!(m.handle_device_key_at(0, Key::KEY_LEFTCTRL, 1, Instant::now()), None);
+            assert_eq!(m.handle_device_key_at(1, Key::KEY_LEFTCTRL, 1, Instant::now()), None);
+            assert_eq!(
+                m.handle_device_key_at(0, Key::KEY_GRAVE, 1, Instant::now()),
+                Some(ControlEvent::HotkeyPressed)
+            );
+            assert_eq!(
+                m.handle_device_key_at(0, Key::KEY_GRAVE, 0, Instant::now()),
+                Some(ControlEvent::HotkeyReleased)
+            );
+        }
+
+        // Device 0 releases Ctrl, but Device 1 still holds Ctrl -> waiter must keep waiting
+        {
+            let mut m = matcher.lock().unwrap();
+            assert_eq!(m.handle_device_key_at(0, Key::KEY_LEFTCTRL, 0, Instant::now()), None);
+            assert!(m.has_held_keys());
+        }
+        let timed_out = waiter.wait_until_released(Duration::from_millis(25));
+        assert!(!timed_out.all_released);
+        assert!(timed_out.remaining.ctrl);
+
+        // Device 1 releases Ctrl -> waiter wakes up
+        let t = thread::spawn({
+            let matcher = Arc::clone(&matcher);
+            let released_cv = Arc::clone(&released_cv);
+            move || {
+                thread::sleep(Duration::from_millis(20));
+                let mut m = matcher.lock().unwrap();
+                m.handle_device_key_at(1, Key::KEY_LEFTCTRL, 0, Instant::now());
+                if !m.has_held_keys() {
+                    released_cv.notify_all();
+                }
+            }
+        });
+        let woke = waiter.wait_until_released(Duration::from_millis(500));
+        t.join().unwrap();
+        assert!(woke.all_released);
     }
 }

@@ -12,9 +12,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::decoder::TransducerModel;
+use crate::decoder::{TransducerModel, MIN_ENCODER_FRAMES};
 use crate::fbank::{FbankConfig, KaldiFbank};
 use crate::vad::{trim_silence, VadConfig};
+use std::borrow::Cow;
+
+pub(crate) const MAX_CHUNK_SAMPLES: usize = 25 * 16_000;
+pub(crate) const MIN_CHUNK_SAMPLES: usize = 2_080;
+pub(crate) const MIN_AUDIBLE_TAIL_SAMPLES: usize = 800;
 
 static SHARED_ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -33,7 +38,7 @@ fn resolve_ort_dylib_path() -> Option<PathBuf> {
             }
         }
     }
-    let system_candidate = PathBuf::from("/usr/lib/voxtype/libonnxruntime.so");
+    let system_candidate = PathBuf::from("/usr/lib/vibezap/libonnxruntime.so");
     if system_candidate.is_file() {
         return Some(system_candidate);
     }
@@ -64,7 +69,7 @@ fn shared_ort_env() -> Result<Environment> {
         ort::init()
     };
     let env = builder
-        .with_name("voxtype-asr")
+        .with_name("vibezap-asr")
         .build()
         .context("failed to initialize ONNX Runtime environment")?;
     let _ = SHARED_ORT_ENV.set(env.clone());
@@ -136,15 +141,18 @@ impl AsrEngine {
             samples_16k
         };
 
+        let chunks = prepare_asr_chunks(audio);
+        if chunks.is_empty() {
+            return Ok(String::new());
+        }
+
         self.ensure_loaded(lang)?;
-        // Split audio >25s into chunks to stay within Zipformer's exported positional encoding window.
-        const MAX_CHUNK_SAMPLES: usize = 25 * 16_000;
         let mut parts: Vec<String> = Vec::new();
-        for chunk in audio.chunks(MAX_CHUNK_SAMPLES) {
-            if chunk.len() < 800 {
+        for chunk in chunks {
+            let features = self.fbank.compute(&chunk);
+            if features.nrows() < MIN_ENCODER_FRAMES {
                 continue;
             }
-            let features = self.fbank.compute(chunk);
             let model = self
                 .loaded
                 .get_mut(&lang)
@@ -182,6 +190,27 @@ impl AsrEngine {
     }
 }
 
+/// Splits audio >25s into chunks within Zipformer's positional encoding window,
+/// skipping sub-50ms tails (<800 samples) and zero-padding <2080-sample chunks so
+/// every chunk produces at least `MIN_ENCODER_FRAMES` (13) fbank frames.
+pub(crate) fn prepare_asr_chunks(audio: &[f32]) -> Vec<Cow<'_, [f32]>> {
+    let mut chunks = Vec::new();
+    for chunk in audio.chunks(MAX_CHUNK_SAMPLES) {
+        if chunk.len() < MIN_AUDIBLE_TAIL_SAMPLES {
+            continue;
+        }
+        if chunk.len() < MIN_CHUNK_SAMPLES {
+            let mut padded = Vec::with_capacity(MIN_CHUNK_SAMPLES);
+            padded.extend_from_slice(chunk);
+            padded.resize(MIN_CHUNK_SAMPLES, 0.0);
+            chunks.push(Cow::Owned(padded));
+        } else {
+            chunks.push(Cow::Borrowed(chunk));
+        }
+    }
+    chunks
+}
+
 /// Convenience crate-root wrapper around [`AsrEngine::ensure_models`].
 pub fn ensure_models(model_dir: &Path, on_progress: impl FnMut(&str, f32)) -> Result<()> {
     AsrEngine::ensure_models(model_dir, on_progress)
@@ -192,14 +221,37 @@ pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(path)
         .with_context(|| format!("failed to open WAV file {}", path.display()))?;
     let spec = reader.spec();
-    let channels = spec.channels.max(1) as usize;
+
+    if spec.sample_rate == 0 {
+        bail!("invalid WAV file {}: sample_rate is 0", path.display());
+    }
+    if spec.channels == 0 {
+        bail!("invalid WAV file {}: channels is 0", path.display());
+    }
+    if spec.bits_per_sample == 0 || spec.bits_per_sample >= 64 {
+        bail!(
+            "unsupported WAV bits_per_sample {} in {}",
+            spec.bits_per_sample,
+            path.display()
+        );
+    }
+
+    let channels = spec.channels as usize;
 
     let interleaved: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
+            .map(|s| s.map(|v| if v.is_finite() { v } else { 0.0 }))
             .collect::<std::result::Result<Vec<_>, _>>()?,
         hound::SampleFormat::Int => {
-            let max_val = (1_i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+            if spec.bits_per_sample > 32 {
+                bail!(
+                    "unsupported integer WAV bits_per_sample {} in {}",
+                    spec.bits_per_sample,
+                    path.display()
+                );
+            }
+            let max_val = (1_i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / max_val))
@@ -216,7 +268,7 @@ pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>> {
             .collect()
     };
 
-    if spec.sample_rate == 16_000 {
+    if mono.is_empty() || spec.sample_rate == 16_000 {
         return Ok(mono);
     }
 
@@ -245,7 +297,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("voxtype_{name}_{nanos}"))
+        std::env::temp_dir().join(format!("vibezap_{name}_{nanos}"))
     }
 
     #[test]
@@ -303,6 +355,191 @@ mod tests {
         let samples = read_wav_16k_mono(&wav_path).unwrap();
         assert_eq!(samples.len(), 1600);
         assert!(samples.iter().all(|&s| (-1.0..=1.0).contains(&s)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_raw_wav(
+        path: &Path,
+        format_tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        data: &[u8],
+    ) {
+        let block_align = channels.saturating_mul(bits_per_sample / 8).max(1);
+        let byte_rate = sample_rate.saturating_mul(block_align as u32);
+        let data_size = data.len() as u32;
+        let riff_size = 36 + data_size;
+
+        let mut bytes = Vec::with_capacity(44 + data.len());
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&format_tag.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.extend_from_slice(data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn wav_rejects_zero_sample_rate_zero_channels_and_invalid_bit_depth() {
+        let dir = unique_temp_dir("wav_edge_errors");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sr0 = dir.join("sr0.wav");
+        write_raw_wav(&sr0, 1, 1, 0, 16, &[0u8; 32]);
+        assert!(read_wav_16k_mono(&sr0).is_err());
+
+        let ch0 = dir.join("ch0.wav");
+        write_raw_wav(&ch0, 1, 0, 16_000, 16, &[0u8; 32]);
+        assert!(read_wav_16k_mono(&ch0).is_err());
+
+        let bps64 = dir.join("bps64.wav");
+        write_raw_wav(&bps64, 1, 1, 16_000, 64, &[0u8; 32]);
+        assert!(read_wav_16k_mono(&bps64).is_err());
+
+        let bps65 = dir.join("bps65.wav");
+        write_raw_wav(&bps65, 1, 1, 16_000, 65, &[0u8; 32]);
+        assert!(read_wav_16k_mono(&bps65).is_err());
+
+        let bps0 = dir.join("bps0.wav");
+        write_raw_wav(&bps0, 1, 1, 16_000, 0, &[0u8; 32]);
+        assert!(read_wav_16k_mono(&bps0).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_handles_empty_stereo_resample_and_float_nonfinite() {
+        let dir = unique_temp_dir("wav_edge_valid");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty 44.1 kHz WAV
+        let empty_wav = dir.join("empty_44k.wav");
+        let empty_spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let writer = hound::WavWriter::create(&empty_wav, empty_spec).unwrap();
+        writer.finalize().unwrap();
+        assert!(read_wav_16k_mono(&empty_wav).unwrap().is_empty());
+
+        // 48 kHz stereo PCM -> 16 kHz mono
+        let stereo_48k = dir.join("stereo_48k.wav");
+        let spec_48k = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w48 = hound::WavWriter::create(&stereo_48k, spec_48k).unwrap();
+        for _ in 0..4_800 {
+            w48.write_sample(16_384_i16).unwrap();
+            w48.write_sample(-16_384_i16).unwrap();
+        }
+        w48.finalize().unwrap();
+        let resampled = read_wav_16k_mono(&stereo_48k).unwrap();
+        assert_eq!(resampled.len(), 1_600);
+        assert!(resampled.iter().all(|&s| s.abs() < 1e-5));
+
+        // 32-bit float WAV with NaN / Inf
+        let float_wav = dir.join("float_dirty.wav");
+        let float_spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut wf = hound::WavWriter::create(&float_wav, float_spec).unwrap();
+        wf.write_sample(0.5_f32).unwrap();
+        wf.write_sample(f32::NAN).unwrap();
+        wf.write_sample(f32::INFINITY).unwrap();
+        wf.write_sample(-0.25_f32).unwrap();
+        wf.finalize().unwrap();
+        let cleaned = read_wav_16k_mono(&float_wav).unwrap();
+        assert_eq!(cleaned, vec![0.5, 0.0, 0.0, -0.25]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_boundaries_always_satisfy_min_encoder_frames() {
+        let fbank = KaldiFbank::new(FbankConfig::default());
+
+        for len in [
+            0,
+            1,
+            799,
+            800,
+            1_600,
+            2_079,
+            2_080,
+            MAX_CHUNK_SAMPLES - 1,
+            MAX_CHUNK_SAMPLES,
+            MAX_CHUNK_SAMPLES + 1,
+            MAX_CHUNK_SAMPLES + 799,
+            MAX_CHUNK_SAMPLES + 800,
+            MAX_CHUNK_SAMPLES + 1_600,
+            MAX_CHUNK_SAMPLES + 2_079,
+            MAX_CHUNK_SAMPLES + 2_080,
+            2 * MAX_CHUNK_SAMPLES + 500,
+            2 * MAX_CHUNK_SAMPLES + 2_080,
+        ] {
+            let audio = vec![0.1_f32; len];
+            let chunks = prepare_asr_chunks(&audio);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                assert!(
+                    chunk.len() >= MIN_CHUNK_SAMPLES,
+                    "len={len} chunk[{idx}] too short: {}",
+                    chunk.len()
+                );
+                assert!(
+                    chunk.len() <= MAX_CHUNK_SAMPLES,
+                    "len={len} chunk[{idx}] too long: {}",
+                    chunk.len()
+                );
+                let feats = fbank.compute(chunk);
+                assert!(
+                    feats.nrows() >= MIN_ENCODER_FRAMES,
+                    "len={len} chunk[{idx}] produced {} < {MIN_ENCODER_FRAMES} frames",
+                    feats.nrows()
+                );
+            }
+        }
+
+        // Verify expected chunk counts specifically across the >25s tail boundary
+        assert_eq!(prepare_asr_chunks(&vec![0.1; MAX_CHUNK_SAMPLES + 799]).len(), 1);
+        assert_eq!(prepare_asr_chunks(&vec![0.1; MAX_CHUNK_SAMPLES + 800]).len(), 2);
+        assert_eq!(
+            prepare_asr_chunks(&vec![0.1; MAX_CHUNK_SAMPLES + 1_200])[1].len(),
+            MIN_CHUNK_SAMPLES
+        );
+        assert_eq!(
+            prepare_asr_chunks(&vec![0.1; MAX_CHUNK_SAMPLES + 2_080])[1].len(),
+            2_080
+        );
+    }
+
+    #[test]
+    fn transcribe_long_silence_and_tiny_non_silent_clips_return_empty_without_models() {
+        let dir = unique_temp_dir("long_silent_models");
+        let mut engine = AsrEngine::new(&dir).unwrap();
+        let long_silence = vec![0.0_f32; MAX_CHUNK_SAMPLES + 16_000];
+        assert_eq!(engine.transcribe(&long_silence, Language::En).unwrap(), "");
+
+        engine.set_vad_enabled(false);
+        let tiny_clip = vec![0.2_f32; 400];
+        assert_eq!(engine.transcribe(&tiny_clip, Language::En).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

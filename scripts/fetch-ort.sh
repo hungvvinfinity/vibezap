@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ORT_VERSION="1.22.0"
+ORT_VERSION="1.24.2"
 ORT_ARCHIVE="onnxruntime-linux-x64-${ORT_VERSION}.tgz"
 ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_ARCHIVE}"
 

@@ -48,15 +48,15 @@ jobs:
           ./scripts/build-deb.sh
           VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
           mkdir -p target/tar-staging
-          cp target/release/voxtype target/tar-staging/voxtype
+          cp target/release/vibezap target/tar-staging/vibezap
           cp target/ort/libonnxruntime.so target/tar-staging/libonnxruntime.so
-          tar -czf target/voxtype-linux-x86_64.tar.gz -C target/tar-staging voxtype libonnxruntime.so
-          cp target/release/voxtype target/voxtype-linux-x86_64
-          (cd target && sha256sum "voxtype_${VERSION}_amd64.deb" "voxtype-linux-x86_64.tar.gz" "voxtype-linux-x86_64" > SHA256SUMS)
+          tar -czf target/vibezap-linux-x86_64.tar.gz -C target/tar-staging vibezap libonnxruntime.so
+          cp target/release/vibezap target/vibezap-linux-x86_64
+          (cd target && sha256sum "vibezap_${VERSION}_amd64.deb" "vibezap-linux-x86_64.tar.gz" "vibezap-linux-x86_64" > SHA256SUMS)
 
       - name: Verify Ubuntu 20.04 ABI compatibility
         run: |
-          for bin in target/release/voxtype target/ort/libonnxruntime.so; do
+          for bin in target/release/vibezap target/ort/libonnxruntime.so; do
             echo "Checking $bin..."
             if readelf -d "$bin" | grep -E 'libssl\.so|libcrypto\.so'; then
               echo "Error: $bin unexpectedly links OpenSSL" >&2
@@ -77,16 +77,16 @@ jobs:
       - name: Smoke test .deb install on Ubuntu 20.04
         run: |
           export DEBIAN_FRONTEND=noninteractive
-          apt-get install -y --no-install-recommends -o Acquire::Retries=5 ./target/voxtype_*_amd64.deb
-          voxtype --help
-          ldd /usr/bin/voxtype
-          ldd /usr/lib/voxtype/libonnxruntime.so
+          apt-get install -y --no-install-recommends -o Acquire::Retries=5 ./target/vibezap_*_amd64.deb
+          vibezap --help
+          ldd /usr/bin/vibezap
+          ldd /usr/lib/vibezap/libonnxruntime.so
 
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/voxtype_*_amd64.deb
-            target/voxtype-linux-x86_64.tar.gz
-            target/voxtype-linux-x86_64
+            target/vibezap_*_amd64.deb
+            target/vibezap-linux-x86_64.tar.gz
+            target/vibezap-linux-x86_64
             target/SHA256SUMS

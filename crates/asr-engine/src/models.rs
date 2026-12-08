@@ -198,7 +198,7 @@ fn download_file(
 ) -> Result<()> {
     let response = agent
         .get(url)
-        .header("User-Agent", "voxtype-asr-engine/0.1")
+        .header("User-Agent", "vibezap-asr-engine/0.1")
         .call()
         .with_context(|| format!("HTTP GET failed for {url}"))?;
 

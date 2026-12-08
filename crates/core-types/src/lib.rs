@@ -93,7 +93,7 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
-/// Persisted user configuration (`~/.config/voxtype/config.toml`).
+/// Persisted user configuration (`~/.config/vibezap/config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -111,9 +111,9 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let model_dir = directories::ProjectDirs::from("com", "voxtype", "voxtype")
+        let model_dir = directories::ProjectDirs::from("com", "vibezap", "vibezap")
             .map(|d| d.data_local_dir().join("models"))
-            .unwrap_or_else(|| PathBuf::from(".voxtype/models"));
+            .unwrap_or_else(|| PathBuf::from(".vibezap/models"));
 
         Self {
             language: Language::Vi,
@@ -130,9 +130,9 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        directories::ProjectDirs::from("com", "voxtype", "voxtype")
+        directories::ProjectDirs::from("com", "vibezap", "vibezap")
             .map(|d| d.config_dir().join("config.toml"))
-            .unwrap_or_else(|| PathBuf::from("voxtype.toml"))
+            .unwrap_or_else(|| PathBuf::from("vibezap.toml"))
     }
 
     pub fn load() -> Self {

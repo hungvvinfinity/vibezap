@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=VoxType
+Name=VibeZap
 Comment=Lightweight CPU-only Vietnamese & English voice typing
-Exec=/usr/bin/voxtype
-Icon=voxtype
+Exec=/usr/bin/vibezap
+Icon=vibezap
 Terminal=false
 Categories=Utility;Audio;
 StartupNotify=false

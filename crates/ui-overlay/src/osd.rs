@@ -10,19 +10,19 @@ pub fn format_state_osd(state: &AppState) -> Option<(&'static str, String, u32)>
         | AppState::UpdateAvailable { .. }
         | AppState::Shutdown => None,
         AppState::Recording { lang, .. } => Some((
-            "Voxtype — Recording",
+            "VibeZap — Recording",
             format!("Listening ({}) [{}]", lang.display_name(), lang.as_code()),
             4000,
         )),
         AppState::Transcribing { lang } => Some((
-            "Voxtype — Transcribing",
+            "VibeZap — Transcribing",
             format!("Transcribing {} audio...", lang.display_name()),
             4000,
         )),
         AppState::Downloading { model, progress } => {
             let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             Some((
-                "Voxtype — Downloading",
+                "VibeZap — Downloading",
                 format!("Downloading {} ({}%)", model, pct),
                 5000,
             ))
@@ -31,10 +31,10 @@ pub fn format_state_osd(state: &AppState) -> Option<(&'static str, String, u32)>
             if text_preview.trim().is_empty() {
                 None
             } else {
-                Some(("Voxtype — Inserted", text_preview.clone(), 2500))
+                Some(("VibeZap — Inserted", text_preview.clone(), 2500))
             }
         }
-        AppState::Error(msg) => Some(("Voxtype — Error", msg.clone(), 6000)),
+        AppState::Error(msg) => Some(("VibeZap — Error", msg.clone(), 6000)),
     }
 }
 
@@ -58,17 +58,55 @@ impl OsdNotifier {
     /// When `fallback_all` is `true` (e.g. when the floating pill window is unavailable),
     /// active states (`Recording`, `Transcribing`, `Downloading`, `Error`) are shown.
     pub fn notify_state(&mut self, state: &AppState, fallback_all: bool) {
+        self.notify_state_with(state, fallback_all, |last_id, summary, body, timeout_ms, is_error| {
+            let mut notif = Notification::new();
+            notif
+                .appname("VibeZap")
+                .summary(summary)
+                .body(body)
+                .timeout(Timeout::Milliseconds(timeout_ms));
+
+            if is_error {
+                notif.urgency(Urgency::Critical);
+            } else {
+                notif.urgency(Urgency::Low);
+            }
+
+            if let Some(id) = *last_id {
+                notif.id(id);
+            }
+
+            match notif.show() {
+                Ok(handle) => {
+                    *last_id = Some(handle.id());
+                }
+                Err(err) => {
+                    log::debug!("D-Bus OSD notification unavailable: {err}");
+                }
+            }
+        });
+    }
+
+    fn notify_state_with<F>(&mut self, state: &AppState, fallback_all: bool, mut dispatch: F)
+    where
+        F: FnMut(&mut Option<u32>, &str, &str, u32, bool),
+    {
         if matches!(
             state,
-            AppState::Idle | AppState::SyncLanguage(_) | AppState::UpdateAvailable { .. }
+            AppState::Idle
+                | AppState::SyncLanguage(_)
+                | AppState::UpdateAvailable { .. }
+                | AppState::Shutdown
         ) {
             self.last_key = None;
             return;
         }
         if !fallback_all && !matches!(state, AppState::Error(_)) {
+            self.last_key = None;
             return;
         }
         let Some((summary, body, timeout_ms)) = format_state_osd(state) else {
+            self.last_key = None;
             return;
         };
 
@@ -78,30 +116,113 @@ impl OsdNotifier {
         }
         self.last_key = Some(key);
 
-        let mut notif = Notification::new();
-        notif
-            .appname("Voxtype")
-            .summary(summary)
-            .body(&body)
-            .timeout(Timeout::Milliseconds(timeout_ms));
+        dispatch(
+            &mut self.last_id,
+            summary,
+            &body,
+            timeout_ms,
+            matches!(state, AppState::Error(_)),
+        );
+    }
+}
 
-        if matches!(state, AppState::Error(_)) {
-            notif.urgency(Urgency::Critical);
-        } else {
-            notif.urgency(Urgency::Low);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::Language;
 
-        if let Some(id) = self.last_id {
-            notif.id(id);
-        }
+    #[test]
+    fn osd_notifier_allows_identical_errors_across_cycles() {
+        let mut osd = OsdNotifier::new();
+        let mut dispatched: Vec<(String, String, bool)> = Vec::new();
+        let record = |osd: &mut OsdNotifier,
+                      out: &mut Vec<(String, String, bool)>,
+                      state: &AppState,
+                      fallback_all: bool| {
+            osd.notify_state_with(state, fallback_all, |_, summary, body, _, is_error| {
+                out.push((summary.to_string(), body.to_string(), is_error));
+            });
+        };
 
-        match notif.show() {
-            Ok(handle) => {
-                self.last_id = Some(handle.id());
-            }
-            Err(err) => {
-                log::debug!("D-Bus OSD notification unavailable: {err}");
-            }
-        }
+        let err = AppState::Error("Mic error: stream failed".into());
+
+        // Cycle 1: first error shows, immediate duplicate is deduplicated.
+        record(&mut osd, &mut dispatched, &err, false);
+        record(&mut osd, &mut dispatched, &err, false);
+        assert_eq!(dispatched.len(), 1);
+
+        // Cycle 2 via Idle -> same error must show again.
+        record(&mut osd, &mut dispatched, &AppState::Idle, false);
+        record(&mut osd, &mut dispatched, &err, false);
+        assert_eq!(dispatched.len(), 2);
+
+        // Cycle 3 via Recording -> same error must show again.
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Recording {
+                lang: Language::Vi,
+                rms: 0.3,
+            },
+            false,
+        );
+        record(&mut osd, &mut dispatched, &err, false);
+        assert_eq!(dispatched.len(), 3);
+
+        // Cycle 4 via Transcribing -> same error must show again.
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Transcribing { lang: Language::Vi },
+            false,
+        );
+        record(&mut osd, &mut dispatched, &err, false);
+        assert_eq!(dispatched.len(), 4);
+
+        // Cycle 5 via Done (both non-empty and empty) -> same error must show again.
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Done {
+                text_preview: "hello".into(),
+            },
+            false,
+        );
+        record(&mut osd, &mut dispatched, &err, false);
+        assert_eq!(dispatched.len(), 5);
+
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Done {
+                text_preview: "".into(),
+            },
+            true,
+        );
+        record(&mut osd, &mut dispatched, &err, true);
+        assert_eq!(dispatched.len(), 6);
+
+        // Fallback mode: 30Hz Recording ticks are deduplicated, then Cycle 2 Error still fires.
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Recording {
+                lang: Language::En,
+                rms: 0.1,
+            },
+            true,
+        );
+        record(
+            &mut osd,
+            &mut dispatched,
+            &AppState::Recording {
+                lang: Language::En,
+                rms: 0.9,
+            },
+            true,
+        );
+        assert_eq!(dispatched.len(), 7);
+        record(&mut osd, &mut dispatched, &err, true);
+        assert_eq!(dispatched.len(), 8);
     }
 }

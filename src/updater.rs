@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_GITHUB_REPO: &str = "hungvvinfinity/voxtype";
+pub const DEFAULT_GITHUB_REPO: &str = "hungvvinfinity/vibezap";
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -117,7 +117,7 @@ pub fn parse_github_release_json(json_str: &str) -> Result<ReleaseInfo> {
 /// Fetches the latest release metadata from GitHub Releases API.
 pub fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let user_agent = format!("voxtype/{APP_VERSION}");
+    let user_agent = format!("vibezap/{APP_VERSION}");
     let agent = http_agent(API_TIMEOUT);
     let mut resp = agent
         .get(&url)
@@ -143,18 +143,18 @@ pub fn check_for_update(repo: &str) -> Result<Option<ReleaseInfo>> {
     }
 }
 
-/// Returns `true` when running from the `.deb`-installed `/usr/bin/voxtype` binary.
+/// Returns `true` when running from the `.deb`-installed `/usr/bin/vibezap` binary.
 pub fn is_installed_via_deb() -> bool {
     let exe_matches = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p == PathBuf::from("/usr/bin/voxtype"))
+        .map(|p| p == PathBuf::from("/usr/bin/vibezap"))
         .unwrap_or(false);
     if !exe_matches {
         return false;
     }
     Command::new("dpkg-query")
-        .args(["-W", "-f=${Status}", "voxtype"])
+        .args(["-W", "-f=${Status}", "vibezap"])
         .output()
         .map(|out| {
             out.status.success()
@@ -170,7 +170,7 @@ fn format_release_notes_text(current: &str, release: &ReleaseInfo) -> String {
         release.notes.clone()
     };
     format!(
-        "VoxType v{new_ver} is available (currently running v{current}).\n\n\
+        "VibeZap v{new_ver} is available (currently running v{current}).\n\n\
          Release Notes:\n\
          ----------------------------------------\n\
          {notes}\n\
@@ -196,7 +196,7 @@ pub fn show_release_notes_and_confirm(current: &str, release: &ReleaseInfo) -> R
         .args([
             "--text-info",
             "--title",
-            &format!("VoxType Update Available (v{})", release.version),
+            &format!("VibeZap Update Available (v{})", release.version),
             "--width=560",
             "--height=420",
             "--ok-label",
@@ -217,8 +217,8 @@ pub fn show_release_notes_and_confirm(current: &str, release: &ReleaseInfo) -> R
     // Fallback if zenity is missing: notify and open release page in browser.
     let _ = Command::new("notify-send")
         .args([
-            "--app-name=Voxtype",
-            &format!("VoxType v{} Available", release.version),
+            "--app-name=VibeZap",
+            &format!("VibeZap v{} Available", release.version),
             &format!("Current: v{current}. Opening release notes in browser."),
         ])
         .status();
@@ -237,7 +237,7 @@ fn verify_sha256_if_available(
     if !is_trusted_github_url(sums_url) {
         anyhow::bail!("Refusing untrusted SHA256SUMS URL: {sums_url}");
     }
-    let user_agent = format!("voxtype/{APP_VERSION}");
+    let user_agent = format!("vibezap/{APP_VERSION}");
     let mut resp = http_agent(API_TIMEOUT)
         .get(sums_url)
         .header("User-Agent", &user_agent)
@@ -280,20 +280,20 @@ where
         .deb_name
         .as_deref()
         .and_then(sanitize_deb_filename)
-        .unwrap_or_else(|| "voxtype_update_amd64.deb".to_string());
+        .unwrap_or_else(|| "vibezap_update_amd64.deb".to_string());
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_dir = std::env::temp_dir().join(format!("voxtype-update-{}-{nanos}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("vibezap-update-{}-{nanos}", std::process::id()));
     std::fs::create_dir(&temp_dir)
         .with_context(|| format!("failed to create {}", temp_dir.display()))?;
     std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o755))?;
     let dest_path = temp_dir.join(&deb_name);
 
     let result = (|| -> Result<InstallOutcome> {
-        let user_agent = format!("voxtype/{APP_VERSION}");
+        let user_agent = format!("vibezap/{APP_VERSION}");
         let mut resp = http_agent(DOWNLOAD_TIMEOUT)
             .get(deb_url)
             .header("User-Agent", &user_agent)
@@ -400,14 +400,14 @@ mod tests {
     #[test]
     fn validates_deb_filenames_and_github_urls() {
         assert_eq!(
-            sanitize_deb_filename("voxtype_0.1.8_amd64.deb").as_deref(),
-            Some("voxtype_0.1.8_amd64.deb")
+            sanitize_deb_filename("vibezap_0.1.8_amd64.deb").as_deref(),
+            Some("vibezap_0.1.8_amd64.deb")
         );
         assert_eq!(sanitize_deb_filename("../evil.deb").as_deref(), Some("evil.deb"));
         assert_eq!(sanitize_deb_filename("bad;name.deb"), None);
         assert_eq!(sanitize_deb_filename("not_a_deb.tar.gz"), None);
-        assert!(is_trusted_github_url("https://github.com/hungvvinfinity/voxtype/releases/tag/v0.1.8"));
-        assert!(!is_trusted_github_url("http://evil.example.com/voxtype.deb"));
+        assert!(is_trusted_github_url("https://github.com/hungvvinfinity/vibezap/releases/tag/v0.1.8"));
+        assert!(!is_trusted_github_url("http://evil.example.com/vibezap.deb"));
     }
 
     #[test]
@@ -415,15 +415,15 @@ mod tests {
         let json = r###"{
             "tag_name": "v0.1.8",
             "body": "## Changes\n- Added Ubuntu .deb installer\n- Added auto-updater",
-            "html_url": "https://github.com/hungvvinfinity/voxtype/releases/tag/v0.1.8",
+            "html_url": "https://github.com/hungvvinfinity/vibezap/releases/tag/v0.1.8",
             "assets": [
                 {
-                    "name": "voxtype-linux-x86_64.tar.gz",
-                    "browser_download_url": "https://example.com/voxtype.tar.gz"
+                    "name": "vibezap-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://example.com/vibezap.tar.gz"
                 },
                 {
-                    "name": "voxtype_0.1.8_amd64.deb",
-                    "browser_download_url": "https://example.com/voxtype_0.1.8_amd64.deb"
+                    "name": "vibezap_0.1.8_amd64.deb",
+                    "browser_download_url": "https://example.com/vibezap_0.1.8_amd64.deb"
                 },
                 {
                     "name": "SHA256SUMS",
@@ -436,10 +436,10 @@ mod tests {
         assert_eq!(info.version, "0.1.8");
         assert_eq!(info.tag_name, "v0.1.8");
         assert!(info.notes.contains("Added Ubuntu .deb installer"));
-        assert_eq!(info.deb_name.as_deref(), Some("voxtype_0.1.8_amd64.deb"));
+        assert_eq!(info.deb_name.as_deref(), Some("vibezap_0.1.8_amd64.deb"));
         assert_eq!(
             info.deb_url.as_deref(),
-            Some("https://example.com/voxtype_0.1.8_amd64.deb")
+            Some("https://example.com/vibezap_0.1.8_amd64.deb")
         );
         assert_eq!(
             info.sha256sums_url.as_deref(),

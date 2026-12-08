@@ -164,7 +164,8 @@ impl KaldiFbank {
                     idx = 2 * len - 1 - idx;
                 }
             }
-            *dst = samples[idx as usize];
+            let s = samples[idx as usize];
+            *dst = if s.is_finite() { s } else { 0.0 };
         }
 
         if self.config.remove_dc_offset {
@@ -233,9 +234,9 @@ fn build_mel_bins(config: &FbankConfig, padded_size: usize) -> Vec<MelBin> {
             let mel = mel_scale(freq);
             if mel > left_mel && mel < right_mel {
                 let w = if mel <= center_mel {
-                    (mel - left_mel) / (center_mel - left_mel)
+                    (mel - left_mel) / (center_mel - left_mel).max(f32::EPSILON)
                 } else {
-                    (right_mel - mel) / (right_mel - center_mel)
+                    (right_mel - mel) / (right_mel - center_mel).max(f32::EPSILON)
                 };
                 if first_idx.is_none() {
                     first_idx = Some(i);
@@ -289,5 +290,22 @@ mod tests {
         let feats = fbank.compute(&short);
         assert_eq!(feats.dim(), (1, 80));
         assert!(feats.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fbank_sanitizes_nan_and_inf_and_meets_min_frame_boundaries() {
+        let fbank = KaldiFbank::new(FbankConfig::default());
+        let mut dirty = vec![0.1_f32; 2080];
+        dirty[0] = f32::NAN;
+        dirty[100] = f32::INFINITY;
+        dirty[500] = f32::NEG_INFINITY;
+        let feats = fbank.compute(&dirty);
+        assert_eq!(feats.nrows(), 13);
+        assert_eq!(feats.ncols(), 80);
+        assert!(feats.iter().all(|v| v.is_finite()));
+
+        assert_eq!(fbank.compute(&vec![0.0_f32; 1999]).nrows(), 12);
+        assert_eq!(fbank.compute(&vec![0.0_f32; 2000]).nrows(), 13);
+        assert_eq!(fbank.compute(&vec![0.0_f32; 2080]).nrows(), 13);
     }
 }

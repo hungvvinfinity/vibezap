@@ -10,7 +10,7 @@ use std::path::PathBuf;
 #[test]
 #[ignore = "downloads real models (~110 MB) and test wavs from HuggingFace"]
 fn e2e_download_and_transcribe_en_and_vi() {
-    let cache_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("voxtype_e2e_models");
+    let cache_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vibezap_e2e_models");
     let mut last_pct = -1i32;
 
     AsrEngine::ensure_models(&cache_dir, |label, progress| {

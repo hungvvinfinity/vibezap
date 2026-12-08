@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 490" width="1200" height="490" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="100%" stop-color="#0D1424"/>
+    </linearGradient>
+    <radialGradient id="accentGlow" cx="0.78" cy="0.35" r="0.5">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="490" rx="20" fill="url(#bgGrad)"/>
+  <rect width="1200" height="490" rx="20" fill="url(#accentGlow)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="488.5" rx="19.25" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="50" y="48" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" letter-spacing="1.4" fill="#38BDF8">SHORTCUTS &amp; SYSTEM TRAY</text>
+  <text x="50" y="76" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="800" fill="#F8FAFC">Zero-Friction Controls for Terminal &amp; Desktop</text>
+  <text x="50" y="100" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" fill="#94A3B8">Global evdev hotkeys + uinput Smart Paste + native StatusNotifierItem (ksni) tray menu</text>
+
+  <!-- LEFT PANEL: Keyboard Shortcuts & Smart Paste -->
+  <g transform="translate(50, 124)">
+    <rect width="684" height="336" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <text x="24" y="34" font-family="Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Global Hotkeys (evdev)</text>
+    <text x="660" y="34" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#64748B">No sudo at runtime (input group)</text>
+
+    <!-- Row 1: Hold F9 2s -->
+    <g transform="translate(24, 50)">
+      <rect width="636" height="66" rx="12" fill="#131C31" stroke="#1E293B" stroke-width="1"/>
+      <!-- F9 Keycap -->
+      <rect x="14" y="15" width="54" height="36" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <rect x="14" y="46" width="54" height="5" rx="2.5" fill="#0F172A"/>
+      <text x="41" y="37" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" font-weight="700" fill="#38BDF8">F9</text>
+      <!-- Hold 2s Pill -->
+      <rect x="76" y="21" width="76" height="24" rx="12" fill="#0C4A6E" fill-opacity="0.55" stroke="#38BDF8" stroke-opacity="0.45"/>
+      <text x="114" y="37" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" font-weight="700" fill="#7DD3FC">Hold 2s</text>
+      <!-- Description -->
+      <text x="172" y="30" font-family="Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Hold-to-Talk Voice Prompt</text>
+      <text x="172" y="49" font-family="Inter, sans-serif" font-size="12" fill="#94A3B8">Quick tap ignored • Release to transcribe &amp; paste (60s cap)</text>
+    </g>
+
+    <!-- Row 2: Esc Cancel -->
+    <g transform="translate(24, 126)">
+      <rect width="636" height="62" rx="12" fill="#131C31" stroke="#1E293B" stroke-width="1"/>
+      <!-- Esc Keycap -->
+      <rect x="14" y="13" width="62" height="36" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <text x="45" y="36" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#F87171">Esc</text>
+      <!-- Description -->
+      <text x="172" y="28" font-family="Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Cancel Recording</text>
+      <text x="172" y="47" font-family="Inter, sans-serif" font-size="12" fill="#94A3B8">Abort immediately without transcribing or touching your clipboard</text>
+    </g>
+
+    <!-- Row 3: Ctrl + Alt + L -->
+    <g transform="translate(24, 198)">
+      <rect width="636" height="62" rx="12" fill="#131C31" stroke="#1E293B" stroke-width="1"/>
+      <!-- Keycaps -->
+      <rect x="14" y="14" width="46" height="34" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <text x="37" y="35.5" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#E2E8F0">Ctrl</text>
+      <text x="66" y="35" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" fill="#64748B">+</text>
+      <rect x="72" y="14" width="42" height="34" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <text x="93" y="35.5" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#E2E8F0">Alt</text>
+      <text x="120" y="35" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" fill="#64748B">+</text>
+      <rect x="126" y="14" width="32" height="34" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <text x="142" y="35.5" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="700" fill="#A5B4FC">L</text>
+      <!-- Description -->
+      <text x="172" y="28" font-family="Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Switch Language  [VI] ↔ [EN]</text>
+      <text x="172" y="47" font-family="Inter, sans-serif" font-size="12" fill="#94A3B8">Instant toggle between Vietnamese (full diacritics) and English</text>
+    </g>
+
+    <!-- Row 4: Smart Paste Summary Strip -->
+    <g transform="translate(24, 272)">
+      <rect width="636" height="46" rx="10" fill="#064E3B" fill-opacity="0.22" stroke="#10B981" stroke-opacity="0.4" stroke-width="1"/>
+      <text x="16" y="27.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="700" fill="#34D399">Smart Paste:</text>
+      <text x="106" y="27.5" font-family="Inter, sans-serif" font-size="12" fill="#E2E8F0">Terminal/IDE → Ctrl+Shift+V   •   GUI Apps → Ctrl+V   •   Clipboard Restored</text>
+    </g>
+  </g>
+
+  <!-- RIGHT PANEL: System Tray Menu -->
+  <g transform="translate(758, 124)">
+    <rect width="392" height="336" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.4"/>
+    <text x="24" y="34" font-family="Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">System Tray (ksni)</text>
+    <!-- Mini Tray Icon Badge -->
+    <g transform="translate(336, 16)">
+      <rect width="32" height="26" rx="7" fill="#1E293B" stroke="#334155"/>
+      <rect x="13" y="5" width="6" height="10" rx="3" fill="#38BDF8"/>
+      <path d="M10 12C10 15.3 12.7 18 16 18C19.3 18 22 15.3 22 12" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M16 18V21" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+
+    <!-- Context Menu Card -->
+    <g transform="translate(26, 52)">
+      <rect width="340" height="264" rx="12" fill="#161E2E" stroke="#334155" stroke-width="1.2"/>
+
+      <!-- Header Items -->
+      <text x="18" y="28" font-family="Inter, sans-serif" font-size="12.5" font-weight="700" fill="#94A3B8">VibeZap</text>
+      <text x="322" y="28" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#64748B">StatusNotifierItem</text>
+      <text x="18" y="49" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" fill="#38BDF8">Status: Idle [VI]</text>
+
+      <line x1="12" y1="62" x2="328" y2="62" stroke="#263248" stroke-width="1"/>
+
+      <!-- Language Submenu -->
+      <rect x="8" y="68" width="324" height="28" rx="6" fill="#1E293B" fill-opacity="0.7"/>
+      <text x="18" y="86.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#F1F5F9">Language</text>
+      <text x="316" y="86.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" fill="#7DD3FC">Vietnamese [VI]  ▸</text>
+
+      <!-- Mode Submenu -->
+      <text x="18" y="114" font-family="Inter, sans-serif" font-size="12.5" font-weight="500" fill="#E2E8F0">Mode</text>
+      <text x="316" y="114" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" fill="#94A3B8">Hold to Talk  ▸</text>
+
+      <!-- Checkmark Items -->
+      <text x="18" y="141" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#10B981">✓</text>
+      <text x="38" y="141" font-family="Inter, sans-serif" font-size="12.5" fill="#E2E8F0">Audio Cue</text>
+
+      <text x="18" y="166" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#10B981">✓</text>
+      <text x="38" y="166" font-family="Inter, sans-serif" font-size="12.5" fill="#E2E8F0">Start on Login</text>
+
+      <line x1="12" y1="180" x2="328" y2="180" stroke="#263248" stroke-width="1"/>
+
+      <!-- Action Items -->
+      <text x="18" y="202" font-family="Inter, sans-serif" font-size="12.5" fill="#E2E8F0">Download Models</text>
+      <text x="18" y="226" font-family="Inter, sans-serif" font-size="12.5" fill="#E2E8F0">Check for Updates...</text>
+      <text x="18" y="250" font-family="Inter, sans-serif" font-size="12.5" fill="#F87171">Quit</text>
+    </g>
+  </g>
+</svg>

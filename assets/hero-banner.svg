@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="50%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#090D1A"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(290 120) rotate(35) scale(420 260)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(920 140) rotate(145) scale(440 280)">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowEmerald" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(600 420) scale(480 180)">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="420" y1="75" x2="780" y2="125" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="65%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="cardStroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.5"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="480" rx="20" fill="url(#bgGrad)"/>
+  <rect width="1200" height="480" rx="20" fill="url(#grid)"/>
+  <rect width="1200" height="480" rx="20" fill="url(#glowCyan)"/>
+  <rect width="1200" height="480" rx="20" fill="url(#glowViolet)"/>
+  <rect width="1200" height="480" rx="20" fill="url(#glowEmerald)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="478.5" rx="19.25" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Top Pill Badge -->
+  <rect x="404" y="26" width="392" height="28" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+  <circle cx="422" cy="40" r="4" fill="#10B981"/>
+  <text x="608" y="44" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.2" fill="#CBD5E1">OFFLINE CPU VOICE-TO-PROMPT  •  RUST + ONNX INT8</text>
+
+  <!-- Brand Logo + Title -->
+  <g transform="translate(454, 70)">
+    <rect width="48" height="48" rx="13" fill="#0F172A" stroke="url(#brandGrad)" stroke-width="2"/>
+    <!-- Mic + Zap Icon -->
+    <rect x="19" y="9" width="10" height="17" rx="5" fill="#38BDF8"/>
+    <path d="M14 22C14 27.52 18.48 32 24 32C29.52 32 34 27.52 34 22" stroke="#E2E8F0" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M24 32V38M18 38H30" stroke="#E2E8F0" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M37 8L32 16H37L34 23" stroke="#34D399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="64" y="38" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="800" letter-spacing="-1" fill="url(#titleGrad)">VibeZap</text>
+  </g>
+
+  <!-- Hero Tagline & Subtitle -->
+  <text x="600" y="158" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="700" letter-spacing="-0.3" fill="#38BDF8">Speak. Release. Prompted.</text>
+  <text x="600" y="186" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="400" fill="#94A3B8">Ultra-fast offline CPU voice-to-prompt for Vibe Coding — Vietnamese (full diacritics) &amp; English</text>
+
+  <!-- Terminal / IDE Prompt Mockup -->
+  <g transform="translate(170, 232)">
+    <!-- Terminal Shadow / Outer Frame -->
+    <rect x="0" y="0" width="860" height="130" rx="14" fill="#0D1322" stroke="url(#cardStroke)" stroke-width="1.2"/>
+    <!-- Terminal Top Bar -->
+    <path d="M1 14C1 6.82 6.82 1 14 1H846C853.18 1 859 6.82 859 14V34H1V14Z" fill="#131C31"/>
+    <line x1="1" y1="34" x2="859" y2="34" stroke="#1E293B" stroke-width="1"/>
+    <circle cx="22" cy="17.5" r="5" fill="#EF4444" fill-opacity="0.85"/>
+    <circle cx="40" cy="17.5" r="5" fill="#F59E0B" fill-opacity="0.85"/>
+    <circle cx="58" cy="17.5" r="5" fill="#10B981" fill-opacity="0.85"/>
+    <text x="430" y="21.5" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">~/workspace — AI Coding Terminal (Claude Code / Cursor / Codex)</text>
+
+    <!-- Terminal Prompt Content -->
+    <text x="26" y="68" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" fill="#38BDF8">❯ prompt</text>
+    <text x="102" y="68" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="500" fill="#F1F5F9">"Viết API auth với JWT, refresh token và unit test"</text>
+    <rect x="498" y="54" width="2.5" height="18" rx="1" fill="#10B981"/>
+
+    <!-- Bottom Terminal Status Line -->
+    <line x1="24" y1="90" x2="836" y2="90" stroke="#1E293B" stroke-width="1" stroke-dasharray="4 4"/>
+    <rect x="26" y="100" width="98" height="20" rx="6" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.45"/>
+    <text x="75" y="114" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#34D399">✓ PASTED</text>
+    <text x="140" y="114" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" fill="#94A3B8">Smart Paste: Ctrl+Shift+V (Terminal)  •  Clipboard Restored</text>
+    <rect x="708" y="100" width="128" height="20" rx="6" fill="#1E293B"/>
+    <text x="772" y="114" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#38BDF8">CPU: 0.45s (14.7×)</text>
+  </g>
+
+  <!-- Floating Dynamic Island Pill Overlapping Terminal Top -->
+  <g transform="translate(472, 206)">
+    <rect x="0" y="0" width="256" height="44" rx="22" fill="#121216" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+    <!-- Pulsing Red Mic Aura -->
+    <circle cx="24" cy="22" r="13" fill="#EF4444" fill-opacity="0.18"/>
+    <circle cx="24" cy="22" r="8.5" fill="#EF4444" fill-opacity="0.38"/>
+    <circle cx="24" cy="22" r="5" fill="#F85149"/>
+    <!-- 7-Bar Waveform -->
+    <rect x="44" y="16" width="5" height="12" rx="2.5" fill="#F87171"/>
+    <rect x="53" y="11" width="5" height="22" rx="2.5" fill="#F6846A"/>
+    <rect x="62" y="8" width="5" height="28" rx="2.5" fill="#F49663"/>
+    <rect x="71" y="13" width="5" height="18" rx="2.5" fill="#F2A85B"/>
+    <rect x="80" y="9" width="5" height="26" rx="2.5" fill="#E8B856"/>
+    <rect x="89" y="14" width="5" height="16" rx="2.5" fill="#DBC652"/>
+    <rect x="98" y="17" width="5" height="10" rx="2.5" fill="#C9D14E"/>
+    <!-- Timer -->
+    <text x="122" y="26.5" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="600" fill="#D4D4D8">0:04</text>
+    <!-- [VI] Badge -->
+    <rect x="194" y="10" width="48" height="24" rx="8" fill="#27272A" stroke="#52525B" stroke-width="1"/>
+    <text x="218" y="26" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="700" fill="#F4F4F5">[VI]</text>
+  </g>
+
+  <!-- Bottom 4 Metric Cards -->
+  <g transform="translate(50, 384)">
+    <!-- Card 1 -->
+    <rect x="0" y="0" width="260" height="68" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="20" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="700" fill="#38BDF8">~14.7× Real-Time</text>
+    <text x="20" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94A3B8">RTF ≈ 0.068 on standard CPU</text>
+
+    <!-- Card 2 -->
+    <rect x="280" y="0" width="260" height="68" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="300" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="700" fill="#818CF8">0% GPU Required</text>
+    <text x="300" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94A3B8">Quantized INT8 Zipformer ONNX</text>
+
+    <!-- Card 3 -->
+    <rect x="560" y="0" width="260" height="68" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="580" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="700" fill="#34D399">100% Offline</text>
+    <text x="580" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94A3B8">Local models • Zero cloud APIs</text>
+
+    <!-- Card 4 -->
+    <rect x="840" y="0" width="260" height="68" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="860" y="28" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="700" fill="#F8FAFC">Wayland &amp; X11</text>
+    <text x="860" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94A3B8">Non-focus-stealing Dynamic Pill</text>
+  </g>
+</svg>

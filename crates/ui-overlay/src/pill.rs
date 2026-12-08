@@ -44,16 +44,20 @@ impl PillVisualState {
             matches!(next, AppState::Recording { .. }) && !matches!(self.state, AppState::Recording { .. });
         if entering_recording {
             self.elapsed_secs = 0.0;
+            self.phase = 0.0;
             self.morph = 0.15;
+            self.rms_bars = [0.0; 7];
         }
         if let AppState::Recording { rms, .. } = &next {
             self.push_rms(*rms);
-        } else if !matches!(next, AppState::Recording { .. }) {
+        } else {
             self.rms_bars = [0.0; 7];
         }
-        if matches!(next, AppState::Idle) {
+        if !should_show_pill(&next) {
             self.morph = 0.0;
             self.elapsed_secs = 0.0;
+            self.phase = 0.0;
+            self.rms_bars = [0.0; 7];
         }
         self.state = next;
     }
@@ -364,5 +368,98 @@ pub fn pixmap_to_argb_u32(pixmap: &Pixmap, dst: &mut [u32]) {
         let g = src_px.green() as u32;
         let b = src_px.blue() as u32;
         *dst_px = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pill_visual_state_resets_cleanly_across_multiple_cycles() {
+        let mut visual = PillVisualState::default();
+        assert_eq!(visual.morph, 0.0);
+        assert_eq!(visual.elapsed_secs, 0.0);
+
+        // Cycle 1: Idle -> Recording -> advance -> 30Hz tick -> Transcribing -> Done -> Idle
+        visual.set_state(AppState::Recording {
+            lang: Language::Vi,
+            rms: 0.8,
+        });
+        assert!((visual.morph - 0.15).abs() < 1e-6);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        assert_eq!(visual.phase, 0.0);
+        assert!(visual.rms_bars[6] > 0.0);
+
+        visual.advance(0.5);
+        assert!((visual.morph - 1.0).abs() < 1e-6);
+        assert!(visual.elapsed_secs >= 0.5);
+        assert!(visual.phase > 0.0);
+
+        // Mid-recording 30Hz rms tick must preserve morph, elapsed_secs, and phase.
+        let prev_elapsed = visual.elapsed_secs;
+        let prev_phase = visual.phase;
+        visual.set_state(AppState::Recording {
+            lang: Language::Vi,
+            rms: 0.4,
+        });
+        assert!((visual.morph - 1.0).abs() < 1e-6);
+        assert_eq!(visual.elapsed_secs, prev_elapsed);
+        assert_eq!(visual.phase, prev_phase);
+
+        visual.set_state(AppState::Transcribing { lang: Language::Vi });
+        assert_eq!(visual.rms_bars, [0.0; 7]);
+        assert!((visual.morph - 1.0).abs() < 1e-6);
+
+        visual.set_state(AppState::Done {
+            text_preview: "xin chao".into(),
+        });
+        assert_eq!(visual.rms_bars, [0.0; 7]);
+
+        visual.set_state(AppState::Idle);
+        assert_eq!(visual.morph, 0.0);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        assert_eq!(visual.phase, 0.0);
+        assert_eq!(visual.rms_bars, [0.0; 7]);
+
+        // Cycle 2: Idle -> Recording -> advance -> Error -> Recording (no Idle in between)
+        visual.set_state(AppState::Recording {
+            lang: Language::En,
+            rms: 0.2,
+        });
+        assert!((visual.morph - 0.15).abs() < 1e-6);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        assert_eq!(visual.phase, 0.0);
+        // Must not carry Cycle 1's 0.8/0.4 rms history.
+        assert!((visual.rms_bars[6] - 0.14).abs() < 1e-5);
+
+        visual.advance(0.3);
+        assert!((visual.morph - 1.0).abs() < 1e-6);
+        assert!(visual.elapsed_secs > 0.0);
+
+        visual.set_state(AppState::Error("mic error".into()));
+        assert_eq!(visual.morph, 0.0);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        assert_eq!(visual.phase, 0.0);
+        assert_eq!(visual.rms_bars, [0.0; 7]);
+
+        // Cycle 3: Error -> Recording -> Done -> Recording directly
+        visual.set_state(AppState::Recording {
+            lang: Language::Vi,
+            rms: 0.5,
+        });
+        assert!((visual.morph - 0.15).abs() < 1e-6);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        visual.advance(0.4);
+        visual.set_state(AppState::Done {
+            text_preview: "ok".into(),
+        });
+        visual.set_state(AppState::Recording {
+            lang: Language::Vi,
+            rms: 0.6,
+        });
+        assert!((visual.morph - 0.15).abs() < 1e-6);
+        assert_eq!(visual.elapsed_secs, 0.0);
+        assert_eq!(visual.phase, 0.0);
     }
 }

@@ -94,15 +94,15 @@ pub fn render_tray_icon(state: &AppState) -> Icon {
     }
 }
 
-/// Checks whether `~/.config/autostart/voxtype.desktop` currently exists.
+/// Checks whether `~/.config/autostart/vibezap.desktop` currently exists.
 pub fn is_autostart_enabled() -> bool {
     directories::BaseDirs::new()
-        .map(|d| d.config_dir().join("autostart/voxtype.desktop").exists())
+        .map(|d| d.config_dir().join("autostart/vibezap.desktop").exists())
         .unwrap_or(false)
 }
 
 /// System tray implementation using `ksni` (StatusNotifierItem).
-pub struct VoxtypeTray {
+pub struct VibeZapTray {
     pub state: AppState,
     pub language: Language,
     pub hotkey_mode: HotkeyMode,
@@ -112,7 +112,7 @@ pub struct VoxtypeTray {
     pub ctrl_tx: Sender<ControlEvent>,
 }
 
-impl VoxtypeTray {
+impl VibeZapTray {
     pub fn new(ctrl_tx: Sender<ControlEvent>, initial_cfg: &AppConfig) -> Self {
         Self {
             state: AppState::Idle,
@@ -132,15 +132,15 @@ impl VoxtypeTray {
     }
 }
 
-impl Tray for VoxtypeTray {
+impl Tray for VibeZapTray {
     const MENU_ON_ACTIVATE: bool = true;
 
     fn id(&self) -> String {
-        "voxtype".to_string()
+        "vibezap".to_string()
     }
 
     fn title(&self) -> String {
-        "Voxtype".to_string()
+        "VibeZap".to_string()
     }
 
     fn status(&self) -> Status {
@@ -156,7 +156,7 @@ impl Tray for VoxtypeTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: format!("VoxType v{APP_VERSION}"),
+            title: format!("VibeZap v{APP_VERSION}"),
             description: format_status_label(&self.state, self.language),
             ..Default::default()
         }
@@ -194,7 +194,7 @@ impl Tray for VoxtypeTray {
 
         vec![
             StandardItem {
-                label: format!("VoxType v{APP_VERSION}"),
+                label: format!("VibeZap v{APP_VERSION}"),
                 enabled: false,
                 ..Default::default()
             }
@@ -308,12 +308,12 @@ impl Tray for VoxtypeTray {
 pub fn spawn_tray(
     ctrl_tx: Sender<ControlEvent>,
     initial_cfg: &AppConfig,
-) -> Option<ksni::blocking::Handle<VoxtypeTray>> {
+) -> Option<ksni::blocking::Handle<VibeZapTray>> {
     const MAX_ATTEMPTS: usize = 5;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
     for attempt in 1..=MAX_ATTEMPTS {
-        let tray = VoxtypeTray::new(ctrl_tx.clone(), initial_cfg);
+        let tray = VibeZapTray::new(ctrl_tx.clone(), initial_cfg);
         match tray.spawn() {
             Ok(handle) => {
                 if attempt > 1 {

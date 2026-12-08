@@ -13,6 +13,7 @@ use crate::models::ModelPaths;
 const BLANK_ID: i64 = 0;
 const SOS_EOS_ID: i64 = 1;
 const UNK_ID: i64 = 2;
+pub(crate) const MIN_ENCODER_FRAMES: usize = 13;
 
 /// Loaded token vocabulary mapping token IDs to BPE pieces.
 #[derive(Debug, Clone)]
@@ -146,11 +147,11 @@ impl TransducerModel {
     /// Runs encoder + greedy RNN-T decoding on `[num_frames, 80]` fbank features.
     pub fn transcribe_features(&mut self, features: ArrayView2<f32>) -> Result<String> {
         let num_frames = features.nrows();
-        if num_frames == 0 {
+        let feat_dim = features.ncols();
+        if num_frames < MIN_ENCODER_FRAMES || feat_dim == 0 {
             return Ok(String::new());
         }
 
-        let feat_dim = features.ncols();
         let x: Array3<f32> = features
             .to_owned()
             .into_shape_with_order((1, num_frames, feat_dim))
@@ -233,7 +234,7 @@ impl TransducerModel {
 
 fn build_session(env: &Environment, model_path: &Path, intra_threads: usize) -> Result<Session> {
     let session = Session::builder(env)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .with_optimization_level(GraphOptimizationLevel::All)
         .map_err(|e| anyhow!("failed to set optimization level: {e}"))?
         .with_intra_threads(intra_threads.max(1))
         .map_err(|e| anyhow!("failed to set intra_threads: {e}"))?
@@ -319,5 +320,6 @@ mod tests {
         // 0xE1 0xBA 0xA1 = 'ạ'
         let text = vocab.decode_ids(&[0, 3, 4, 2, 5, 6, 7, 1]);
         assert_eq!(text, "Xin chàoạ");
+        assert_eq!(MIN_ENCODER_FRAMES, 13);
     }
 }
